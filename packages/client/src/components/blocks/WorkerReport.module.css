@@ -1,0 +1,60 @@
+.root {
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.heading strong {
+  font-weight: 650;
+}
+.status {
+  font-size: 0.82em;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.summary {
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+}
+.section {
+  margin: 14px 0 0;
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+.section h4 {
+  font-size: 0.95em;
+  margin: 0 0 6px;
+  font-weight: 650;
+}
+.section ul {
+  padding-inline-start: 1.3em;
+  margin: 0;
+}
+.section li {
+  margin: 5px 0;
+  white-space: pre-wrap;
+}
+.raw {
+  margin-top: 12px;
+  color: var(--text-secondary);
+  font-size: 0.85em;
+}
+.raw summary {
+  cursor: pointer;
+}
+.raw pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow: auto;
+  margin: 8px 0 0;
+}

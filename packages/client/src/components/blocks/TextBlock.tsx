@@ -45,6 +45,7 @@ import { RenderModeGlyph } from "../ui/RenderModeGlyph";
 import { useTurnImageGalleryNavigation } from "../TurnImageGallery";
 import { ParagraphQuoteRail } from "../ParagraphQuoteRail";
 import styles from "./TextBlock.module.css";
+import { parseWorkerReport, WorkerReport } from "./WorkerReport";
 import { useGlossaryArtifact } from "../../contexts/GlossaryContext";
 import { annotateGlossaryHtml } from "../../lib/glossary/annotateGlossaryHtml";
 import { annotateIssueMentionsHtml } from "../../lib/issueMentionLinks";
@@ -321,7 +322,12 @@ export const TextBlock = memo(function TextBlock({
   );
 
   const showStreamingContent = isStreaming && useStreamingContent;
-  const canToggleRendered = serverMarkdownChanged || localMathPreview.changed;
+  const workerReport = useMemo(
+    () => (isStreaming ? null : parseWorkerReport(text)),
+    [isStreaming, text],
+  );
+  const canToggleRendered =
+    Boolean(workerReport) || serverMarkdownChanged || localMathPreview.changed;
   const { showRendered, toggleLocalMode } = useRenderModeToggle(
     canToggleRendered,
     {
@@ -496,7 +502,9 @@ export const TextBlock = memo(function TextBlock({
 
         {/* Show fallback content when not actively streaming */}
         {!showStreamingContent &&
-          (showRendered && augmentHtml ? (
+          (showRendered && workerReport ? (
+            <WorkerReport report={workerReport} raw={text} />
+          ) : showRendered && augmentHtml ? (
             <RenderedHtmlIsland
               artifact={glossaryArtifact}
               html={augmentHtml}
