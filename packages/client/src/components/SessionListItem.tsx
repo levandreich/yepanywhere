@@ -10,7 +10,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -23,6 +22,7 @@ import type { AgentActivity } from "../hooks/useFileActivity";
 import { useHoverCardSettings } from "../hooks/useHoverCardAppearance";
 import { useLongPress } from "../hooks/useLongPress";
 import { useSessionHoverCardController } from "../hooks/useSessionHoverCardController";
+import type { SidebarCodexWorker } from "../hooks/useSidebarCodexWorkers";
 import {
   useTooltipMode,
   useVisibilityAwareTextTooltip,
@@ -40,7 +40,6 @@ import {
   formatSessionRelativeTime,
 } from "../lib/sessionAge";
 import {
-  providerChildActivityLevels,
   providerChildSessionHref,
   providerChildTitle,
 } from "../lib/providerChildSessions";
@@ -57,6 +56,7 @@ import type {
   SessionStatus,
 } from "../types";
 import { ProviderChildNavTarget } from "./ProviderChildNavTarget";
+import { SidebarSessionChildren } from "./SidebarSessionChildren";
 import { ContextUsageIndicator } from "./ContextUsageIndicator";
 import { ProviderBadge } from "./ProviderBadge";
 import { SessionHoverCard } from "./SessionHoverCard";
@@ -138,6 +138,8 @@ export interface SessionListItemProps {
   parentSessionKind?: "btw-aside";
   /** Provider-native child work attached to this canonical YA session. */
   providerChildren?: ProviderChildSessionSummary[];
+  codexWorkers?: readonly SidebarCodexWorker[];
+  currentChildSessionId?: string;
 
   // Feature toggles
   mode: "card" | "compact";
@@ -282,6 +284,8 @@ function SessionListItemRow({
   parentSessionId,
   parentSessionKind,
   providerChildren = [],
+  codexWorkers,
+  currentChildSessionId,
   // Feature toggles
   mode,
   searchPreviews,
@@ -712,7 +716,8 @@ function SessionListItemRow({
     [clearPreview],
   );
 
-  // Build CSS classes
+  const hasWorkers = Boolean(codexWorkers?.length);
+  const hasCompactChildren = providerChildren.length > 0 || hasWorkers;
   const liClasses = [
     styles.sessionListItem,
     searchPreviews !== undefined && styles.searchRow,
@@ -724,7 +729,7 @@ function SessionListItemRow({
     isBtwAside && btwStyles.btwAsideSession,
     mode === "compact" && styles.compactRow,
     mode === "compact" &&
-      providerChildren.length > 0 &&
+      hasCompactChildren &&
       styles.compactWithProviderChildren,
   ]
     .filter(Boolean)
@@ -750,22 +755,21 @@ function SessionListItemRow({
     { count: providerChildren.length },
   );
   const providerChildrenTooltip = [
-    providerChildrenLabel,
+    hasWorkers ? t("sidebarChildSessions") : providerChildrenLabel,
     ...providerChildren.map(
       (child) => child.title || child.agentType || t("providerChildFallback"),
     ),
+    ...(codexWorkers ?? []).map((worker) => worker.title || "Codex worker"),
   ].join("\n");
   const providerChildrenDisclosureLabel = t(
-    providerChildrenExpanded
-      ? "providerChildrenCollapse"
-      : "providerChildrenExpand",
+    hasWorkers
+      ? providerChildrenExpanded
+        ? "sidebarChildSessionsCollapse"
+        : "sidebarChildSessionsExpand"
+      : providerChildrenExpanded
+        ? "providerChildrenCollapse"
+        : "providerChildrenExpand",
     { title: visibleTitle },
-  );
-  // Children arrive newest-transcript-activity first; the rail marks which of
-  // them actually ran last so the order is readable without a timestamp column.
-  const providerChildActivity = useMemo(
-    () => providerChildActivityLevels(providerChildren),
-    [providerChildren],
   );
 
   const handleBtwBadgeClick = useCallback(
@@ -964,7 +968,7 @@ function SessionListItemRow({
         />
       )}
 
-      {mode === "compact" && providerChildren.length > 0 && (
+      {mode === "compact" && hasCompactChildren && (
         <ButtonBase
           className={styles.providerChildrenDisclosure}
           aria-label={providerChildrenDisclosureLabel}
@@ -1357,84 +1361,20 @@ function SessionListItemRow({
         />
       </span>
 
-      {mode === "compact" &&
-        providerChildren.length > 0 &&
-        providerChildrenExpanded && (
-          <ul
-            id={providerChildrenOutlineId}
-            className={styles.providerChildrenOutline}
-            aria-label={providerChildrenLabel}
-            onPointerEnter={(event) => {
-              event.stopPropagation();
-              clearPreview();
-            }}
-          >
-            {providerChildren.map((child) => {
-              const childTitle = providerChildTitle(
-                child,
-                t("providerChildFallback"),
-              );
-              const activityLevel =
-                providerChildActivity.get(child.id) ?? "older";
-              const activityAge = formatBriefAge(child.updatedAt);
-              return (
-                <li
-                  key={child.id}
-                  className={styles.providerChildrenOutlineItem}
-                >
-                  <Link
-                    to={providerChildSessionHref(
-                      basePath,
-                      projectId,
-                      sessionId,
-                      child.id,
-                    )}
-                    className={styles.providerChildrenOutlineLink}
-                    title={
-                      activityAge
-                        ? `${childTitle} — ${t("providerChildActivityAge", {
-                            age: activityAge,
-                          })}`
-                        : childTitle
-                    }
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (
-                        !event.metaKey &&
-                        !event.ctrlKey &&
-                        !event.shiftKey &&
-                        !event.altKey
-                      ) {
-                        onNavigate?.();
-                      }
-                    }}
-                    onAuxClick={(event) => event.stopPropagation()}
-                  >
-                    <span
-                      className={`${styles.providerChildrenActivity} ${
-                        activityLevel === "latest"
-                          ? styles.providerChildrenActivityLatest
-                          : activityLevel === "recent"
-                            ? styles.providerChildrenActivityRecent
-                            : ""
-                      }`}
-                      data-activity={activityLevel}
-                      aria-hidden
-                    />
-                    <span className={styles.providerChildrenOutlineTitle}>
-                      {childTitle}
-                    </span>
-                    {child.agentType && child.agentType !== childTitle && (
-                      <span className={styles.providerChildrenOutlineType}>
-                        {child.agentType}
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+      {mode === "compact" && hasCompactChildren && providerChildrenExpanded && (
+        <SidebarSessionChildren
+          id={providerChildrenOutlineId}
+          label={hasWorkers ? t("sidebarChildSessions") : providerChildrenLabel}
+          basePath={basePath}
+          projectId={projectId}
+          sessionId={sessionId}
+          providerChildren={providerChildren}
+          codexWorkers={codexWorkers}
+          currentChildSessionId={currentChildSessionId}
+          onNavigate={onNavigate}
+          clearPreview={clearPreview}
+        />
+      )}
 
       {showShareModal &&
         (publicShareManagementAvailable ? (

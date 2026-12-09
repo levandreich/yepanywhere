@@ -24,6 +24,7 @@ import { usePublicShareStatus } from "../hooks/usePublicShareStatus";
 import { useRemoteBasePath } from "../hooks/useRemoteBasePath";
 import { useServerSettings } from "../hooks/useServerSettings";
 import { useSidebarDuplicateHiding } from "../hooks/useSidebarDuplicateHiding";
+import { useSidebarCodexWorkers } from "../hooks/useSidebarCodexWorkers";
 import { useSidebarSessionRecords } from "../hooks/useSidebarSessionRecords";
 import { useSidebarSessionOrder } from "../hooks/useSidebarSessionOrder";
 import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "../hooks/useSidebarWidth";
@@ -591,18 +592,12 @@ export function Sidebar({
     [orderedSessions.categories],
   );
 
-  const sidebarProjectIds = useMemo(
+  const sidebarSessions = useMemo(
     () => [
-      ...new Set(
-        [
-          ...filteredStarredSessions,
-          ...recentDaySessions,
-          ...olderSessions,
-          ...Object.values(groupSessionLists).flat(),
-        ]
-          .map((session) => session.projectId)
-          .filter(Boolean),
-      ),
+      ...filteredStarredSessions,
+      ...recentDaySessions,
+      ...olderSessions,
+      ...Object.values(groupSessionLists).flat(),
     ],
     [
       filteredStarredSessions,
@@ -610,6 +605,18 @@ export function Sidebar({
       olderSessions,
       groupSessionLists,
     ],
+  );
+  const { byParent: codexWorkers, nestedIds } = useSidebarCodexWorkers(
+    sidebarSessions,
+    principalResolved && !isLimitedUser && (isDesktop ? !isCollapsed : isOpen),
+  );
+  const sidebarProjectIds = useMemo(
+    () => [
+      ...new Set(
+        sidebarSessions.map((session) => session.projectId).filter(Boolean),
+      ),
+    ],
+    [sidebarSessions],
   );
   const projectQueueProjectIds = useMemo(
     () =>
@@ -717,39 +724,48 @@ export function Sidebar({
   // Duplicate-title hiding is fail-open (see sidebarDuplicateSessions.ts).
   const [showHiddenRecent, setShowHiddenRecent] = useState(false);
   const [showHiddenOlder, setShowHiddenOlder] = useState(false);
-  const groupDuplicateSessions = useCallback(
+  const topLevelSessions = useCallback(
     (sessions: SidebarSessionItem[]) =>
-      groupSidebarDuplicateSessions(
-        sessions,
-        currentSessionId,
-        projectQueuedSessionIds,
-      ),
-    [currentSessionId, projectQueuedSessionIds],
+      sessions.filter(({ id }) => !nestedIds.has(id)),
+    [nestedIds],
+  );
+  const groupDuplicateSessions = useCallback(
+    (sessions: SidebarSessionItem[]) => {
+      const topLevel = topLevelSessions(sessions);
+      return sidebarDuplicateHidingEnabled
+        ? groupSidebarDuplicateSessions(
+            topLevel,
+            currentSessionId,
+            projectQueuedSessionIds,
+            codexWorkers,
+          )
+        : { visible: topLevel, hidden: [] };
+    },
+    [
+      topLevelSessions,
+      sidebarDuplicateHidingEnabled,
+      currentSessionId,
+      projectQueuedSessionIds,
+      codexWorkers,
+    ],
+  );
+  const { visible: visibleRecent, hidden: hiddenRecent } = useMemo(
+    () => groupDuplicateSessions(recentDaySessions),
+    [groupDuplicateSessions, recentDaySessions],
+  );
+  const { visible: visibleOlder, hidden: hiddenOlder } = useMemo(
+    () => groupDuplicateSessions(olderSessions),
+    [groupDuplicateSessions, olderSessions],
   );
 
-  const { visibleRecent, hiddenRecent } = useMemo(() => {
-    if (!sidebarDuplicateHidingEnabled) {
-      return { visibleRecent: recentDaySessions, hiddenRecent: [] };
-    }
-    const { visible, hidden } = groupDuplicateSessions(recentDaySessions);
-    return { visibleRecent: visible, hiddenRecent: hidden };
-  }, [
-    groupDuplicateSessions,
-    recentDaySessions,
-    sidebarDuplicateHidingEnabled,
-  ]);
-
-  const { visibleOlder, hiddenOlder } = useMemo(() => {
-    if (!sidebarDuplicateHidingEnabled) {
-      return { visibleOlder: olderSessions, hiddenOlder: [] };
-    }
-    const { visible, hidden } = groupDuplicateSessions(olderSessions);
-    return { visibleOlder: visible, hiddenOlder: hidden };
-  }, [groupDuplicateSessions, olderSessions, sidebarDuplicateHidingEnabled]);
-
   const displayed = {
-    ...groupSessionLists,
-    starred: filteredStarredSessions,
+    ...Object.fromEntries(
+      Object.entries(groupSessionLists).map(([key, rows]) => [
+        key,
+        topLevelSessions(rows),
+      ]),
+    ),
+    starred: topLevelSessions(filteredStarredSessions),
     recent: visibleRecent,
     hiddenRecent,
     older: visibleOlder,
@@ -813,6 +829,7 @@ export function Sidebar({
   // hover card.
   const renderCompactSession = (session: SidebarSessionItem) => {
     const hasProjectQueue = projectQueuedSessionIds.has(session.id);
+    const workers = codexWorkers.get(session.id);
     return (
       <SessionListItem
         key={session.id}
@@ -832,6 +849,12 @@ export function Sidebar({
         providerChildren={
           providerChildrenBySessionId.get(session.id) ??
           session.providerChildren
+        }
+        codexWorkers={workers}
+        currentChildSessionId={
+          workers?.some(({ id }) => id === currentSessionId)
+            ? currentSessionId
+            : undefined
         }
         status={session.ownership}
         pendingInputType={session.pendingInputType}
