@@ -47,6 +47,8 @@ export interface LimitedLaunchBody {
   routerPoolId?: string;
   routerPolicy?: string;
   routerClaudeAiConnectors?: boolean;
+  routerAllowCredits?: boolean;
+  routerSessionSize?: string;
 }
 
 /** What a request asked for, as distinct from what the launch will use. */
@@ -88,12 +90,16 @@ function hostEscapeError(options: {
   routerPoolId?: string;
   routerPolicy?: string;
   routerClaudeAiConnectors?: boolean;
+  routerAllowCredits?: boolean;
+  routerSessionSize?: string;
 }): string | null {
   if (
     options.routerAccountId !== undefined ||
     options.routerPoolId !== undefined ||
     options.routerPolicy !== undefined ||
-    options.routerClaudeAiConnectors !== undefined
+    options.routerClaudeAiConnectors !== undefined ||
+    options.routerAllowCredits !== undefined ||
+    options.routerSessionSize !== undefined
   )
     return "Router account and pool selection requires the server owner";
   if (options.executor) {

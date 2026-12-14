@@ -413,7 +413,10 @@ fork/clone migration step. The [roadmap](../docs/roadmap/README.md) owns priorit
   folder never re-homes a session; only the saved project is published, so
   this neither merges projects nor authorizes another native storage scope.
   The projection reads no filesystem state and is kept like any other bound
-  row.
+  row. Antigravity rows follow the same rule: it records the spelling its
+  process was given, so a session saved under the resolved folder is
+  observed under the link (ten sessions withheld on 2026-12-10, which also
+  held the catalogue at `complete: false`).
 - Read-side catalogue projection withholds conflicting native observations
   while continuing to publish healthy rows. The selected project, public id,
   native binding, metadata and transcript are never rewritten to settle a
@@ -860,12 +863,17 @@ The transcript owns the prompt's display once delivery is confirmed.
 
 Providers should publish the actual native session ID as soon as it is known.
 The committed binding is projected as optional `nativeSessionId` and
-`nativeSessionFamily` in detail, metadata and creation-change events. When N
-differs from Y, a current viewer replaces its history entry with
+`nativeSessionFamily` in list/sidebar summaries, detail, metadata and
+creation-change events. When N differs from Y, sidebar/list rows link directly
+to `/projects/P/sessions/F/N` (recording the in-memory `F/N -> Y` mapping so
+clicking needs no server round trip or post-navigation URL replace) and a
+current viewer visiting `/sessions/Y` replaces its history entry with
 `/projects/P/sessions/F/N`: F is the native family (`codex`, `pi`, …), N the
 provider's rollout ID, and Y remains the permanent YA resource identity. When
-they are equal, as for Claude, the URL stays `/sessions/Y`. The sidebar, API
-operations and retained DOM use Y. URL replacement preserves the mounted
+they are equal, as for Claude, the URL stays `/sessions/Y`. Sidebar selection,
+API operations and retained DOM stay keyed by Y. "Copy session id" (and
+right-clicking a sidebar row) copies `F/N` whenever both native fields are
+present, falling back to Y otherwise. URL replacement preserves the mounted
 session, draft, hash and query parameters, because the client remembers which
 Y it gave that path.
 

@@ -152,6 +152,15 @@ menu.
    keystroke: appends the selection as a quote block to the composer, moves
    focus to the composer, and that same keystroke becomes the first character
    of the comment typed below the quote.
+
+   On a touch phone, select a transcript passage and tap the session's message
+   field to quote it. An empty field shows “Tap to reply to selection” and a
+   short excerpt. The same gesture works in a session viewer that offers
+   **Quote reply** and leaves the composer visible. Touch-down captures the
+   current range after any handle adjustments. Completing the tap appends the
+   quote to the draft and focuses the field with the caret on the next line.
+   Dismissing the selection or cancelling the tap leaves the draft alone.
+   The gesture follows the **Quote selected text** preference.
 2. **Action cluster near a selection.** Enabled circles appear beside a live
    selection without covering it. The green `>` focuses the composer (raising
    the soft keyboard on touch) and runs the same quote-comment. Optional
@@ -199,7 +208,8 @@ menu.
 
    Regression: `packages/client/e2e/selection-during-activity.spec.ts`.
 3. **Context menu over selected text.** Right-clicking inside a non-empty,
-   registered selection opens direct **Copy text**, **Copy Markdown**, **Quote
+   registered selection opens direct **Copy text**, **Copy Markdown**,
+   **Copy selection as rich text**, **Quote
    reply**, and **New session** rows, omitting actions whose destination is not
    available. This full menu does not depend on which compact bubble actions
    are enabled. A right-click outside the selected range retains its ordinary
@@ -407,7 +417,7 @@ The genuinely hard parts already exist for copy-selection-as-markdown and the
   `extractMarkdownSnippetsFromSelection(root)` walks the registered source
   elements and returns per-block snippets plus source elements/ranges.
   Markdown copy and quote-comment consume that projection; ordinary Copy
-  serializes the same ranges as visible text through `getSelectionPlainText`.
+  puts visible text and semantic HTML for the same ranges on the clipboard.
 - **"Two newlines if the composer is non-empty."** `appendComposerTransferDraft`
   in `pages/SessionPage.tsx` *is* this rule, already used by the `/btw`
   transfer. Quote insertion = `appendComposerTransferDraft(getDraft(),

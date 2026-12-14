@@ -14,6 +14,10 @@ import { ApiReceiptStore } from "../../src/core-api/receipt-store.js";
 import { SessionCommands } from "../../src/core-api/session-commands.js";
 import { nativeSessionCommandOwner } from "../../src/core-api/native-session-commands.js";
 import {
+  RouterRefusedBeforeProvider,
+  routerCreditsRequired,
+} from "../../src/services/agent-auth-router-control.js";
+import {
   createSessionRequest,
   inputRequest,
 } from "../../src/core-api/command-contracts.js";
@@ -640,8 +644,12 @@ it("inherits routing by default and honors explicit pool and Direct choices", as
         thinking: "on:high",
         serviceTier: "priority",
         permissionMode: "plan",
+        routerAllowCredits: true,
+        routerSessionSize: "large",
       }),
     ).toMatchObject({ state: "accepted" });
+    for (const inheritedOnly of ["routerAllowCredits", "routerSessionSize"])
+      expect(startSession.mock.calls[0]![3]).not.toHaveProperty(inheritedOnly);
     expect(startSession.mock.calls[1]![2]).toBe("plan");
     expect(startSession.mock.calls[1]![3]).toMatchObject({
       providerName: "codex",
@@ -650,7 +658,53 @@ it("inherits routing by default and honors explicit pool and Direct choices", as
       model: "release-model",
       effort: "high",
       serviceTier: "priority",
+      routerAllowCredits: true,
+      routerSessionSize: "large",
     });
+    for (const extra of [
+      { provider: "codex", routerAccountId: "acct" },
+      { provider: "claude", routerPoolId: "pool" },
+      { provider: "codex", routing: "direct" },
+    ])
+      expect(
+        createSessionRequest.safeParse({
+          requestId: "credits",
+          projectId: "p",
+          prompt: "work",
+          routerAllowCredits: true,
+          ...extra,
+        }).success,
+      ).toBe(false);
+    const sized = (extra: Record<string, unknown>) =>
+      createSessionRequest.safeParse({
+        requestId: "session-size",
+        projectId: "p",
+        prompt: "work",
+        ...extra,
+      }).success;
+    for (const routerSessionSize of ["small", "standard", "large"])
+      for (const provider of ["claude", "codex", "antigravity"])
+        expect(
+          sized({ provider, routerPoolId: "pool", routerSessionSize }),
+        ).toBe(true);
+    for (const extra of [
+      { provider: "claude", routerPoolId: "pool", routerSessionSize: "huge" },
+      { provider: "claude", routerPoolId: "pool", routerSessionSize: "" },
+      { provider: "claude", routerSessionSize: "small" },
+      {
+        provider: "codex",
+        routerAccountId: "acct",
+        routerSessionSize: "small",
+      },
+      { provider: "codex", routing: "direct", routerSessionSize: "small" },
+      {
+        provider: "codex",
+        routing: "direct",
+        routerPoolId: "pool",
+        routerSessionSize: "small",
+      },
+    ])
+      expect(sized(extra)).toBe(false);
     expect(startSession.mock.calls[1]![3]).not.toHaveProperty(
       "routerAccountId",
       "acct",
@@ -702,6 +756,21 @@ it("inherits routing by default and honors explicit pool and Direct choices", as
       expect(settings).not.toHaveProperty("routerPolicy");
     }
     expect(startSession).toHaveBeenCalledTimes(4);
+    startSession.mockImplementationOnce(async () => {
+      throw new RouterRefusedBeforeProvider(routerCreditsRequired(["12.5"]));
+    });
+    expect(
+      await create("credits-only", "codex", {
+        routerPoolId: "other-pool",
+        model: "release-model",
+      }),
+    ).toMatchObject({
+      state: "failed",
+      failure: {
+        code: "credits_required",
+        message: expect.stringContaining("routerAllowCredits: true"),
+      },
+    });
   } finally {
     store.close();
     database.close();

@@ -18,6 +18,7 @@ import {
 } from "../lib/markdownSelectionCopy";
 import { createCommentAnchor, type CommentAnchor } from "../lib/commentAnchors";
 import { getSelectionPlainText } from "../lib/selectionClipboard";
+import { getSemanticHtmlClipboardPayload } from "../lib/semanticHtmlClipboard";
 
 const TRANSCRIPT_SELECTION_ACTIVE_ATTRIBUTE =
   "data-session-transcript-selection-active";
@@ -355,6 +356,11 @@ export function useSelectionActionCapture({
       if (selectionRoot) {
         const snippets = extractMarkdownSnippetsFromSelection(selectionRoot);
         if (snippets.length === 0) return;
+        const rich = getSemanticHtmlClipboardPayload(
+          selectionRoot,
+          snippets.map(({ range }) => range),
+        );
+        if (rich) event.clipboardData.setData("text/html", rich.html);
         event.clipboardData.setData(
           "text/plain",
           getSelectionPlainText(snippets),
@@ -562,9 +568,15 @@ export function useSelectionActionCapture({
         });
       }, 0);
     };
-    const handlePointerCancel = () => {
+    const handlePointerCancel = (event: PointerEvent) => {
+      const nativeTouchSelection =
+        selectionPointerStartedRef.current &&
+        event.pointerType === "touch" &&
+        rootDocument.getSelection()?.isCollapsed === false;
       selectionPointerStartedRef.current = false;
       cancelRateLimitedUpdate();
+      // A native long-press can take the pointer after the final range change.
+      if (nativeTouchSelection) scheduleRateLimitedUpdate();
     };
     const updateFromSelectionRange = () => {
       if (selectionPointerStartedRef.current) {

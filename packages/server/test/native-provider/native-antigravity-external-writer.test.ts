@@ -22,11 +22,84 @@ import { nativeFixture } from "./fixture.js";
 import { providers } from "./selection.js";
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
-afterEach(async () => {
+const activeFixtures: Array<Awaited<ReturnType<typeof nativeFixture>>> = [];
+let activePhase = "";
+const MODEL_NEXT_TIMEOUT_MS = 30_000;
+const RESTART_RECOVERY_NOTICE =
+  "All your background tasks have been stopped due to server restart.";
+
+/**
+ * Answer the model request carrying `expectedText`. When a second `agy` boots
+ * against the same `--gemini-dir` right after an earlier `agy` stopped, it can
+ * auto-resume that earlier conversation with a server-restart notice; reply to
+ * any such recovery request without consuming the prompt this turn awaits.
+ */
+async function answerPrompt(
+  f: Awaited<ReturnType<typeof nativeFixture>>,
+  expectedText: string,
+  reply: string,
+) {
+  const deadline = Date.now() + MODEL_NEXT_TIMEOUT_MS;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw Error(
+        `Timed out waiting for model request containing ${JSON.stringify(expectedText)} (${f.model.requests.length} requests received)`,
+      );
+    }
+    const exchange = await f.model.next(remaining);
+    const serialized = JSON.stringify(exchange.body);
+    if (
+      serialized.includes(RESTART_RECOVERY_NOTICE) &&
+      !serialized.includes(expectedText)
+    ) {
+      exchange.finish("RESTART_RECOVERY_ACK");
+      continue;
+    }
+    exchange.finish(reply);
+    return;
+  }
+}
+
+afterEach(async (context) => {
+  if (context.task.result?.state === "fail") {
+    for (const f of activeFixtures) {
+      console.info(
+        JSON.stringify(
+          {
+            phase: activePhase,
+            provider: f.provider,
+            state: f.proc.state,
+            requestCount: f.model.requests.length,
+            requestModels: f.model.requests.map((r) => r.model),
+            auxiliaryKinds: f.model.auxiliaryRequests.map((a) => a.kind),
+            events: f.events.slice(-15).map((m) => ({
+              type: m.type,
+              subtype: m.subtype,
+              error:
+                m.type === "error"
+                  ? JSON.stringify(m).slice(0, 2000)
+                  : undefined,
+            })),
+            errors: f.errors.map((e) => e.message),
+            diagnostics: f.diagnostics,
+            nativeDiagnostics: f.nativeDiagnostics,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+  }
+  activePhase = "";
+  activeFixtures.splice(0);
   setAntigravityLiveLimitsForTests();
   vi.restoreAllMocks();
   while (cleanups.length) await cleanups.pop()!();
-});
+  // Closing multiple real agy processes sequentially under contention can
+  // exceed Vitest's 10 s default hook timeout (observed >10 s across 4-way
+  // parallel runs on macOS; allow 3x that lower bound).
+}, 30_000);
 
 /** Longer than the provider-root watcher's debounce plus the tracker's batch. */
 const handled = () => new Promise((resolve) => setTimeout(resolve, 1_500));
@@ -39,8 +112,9 @@ const handled = () => new Promise((resolve) => setTimeout(resolve, 1_500));
  */
 async function owned() {
   const f = await nativeFixture("antigravity");
+  activeFixtures.push(f);
   cleanups.push(() => f.close());
-  (await f.model.next()).finish("FIRST_DONE");
+  (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish("FIRST_DONE");
   await f.output("FIRST_DONE");
   await f.idle();
   const gemini = f.environment.GEMINI_HOME!;
@@ -110,9 +184,9 @@ async function owned() {
         const turn = runtime.call(
           "session/prompt",
           { sessionId, prompt: [{ type: "text", text }] },
-          0,
+          MODEL_NEXT_TIMEOUT_MS,
         );
-        (await f.model.next()).finish(`${text}_DONE`);
+        await answerPrompt(f, text, `${text}_DONE`);
         await turn;
       },
     };
@@ -143,33 +217,36 @@ describe.skipIf(!providers.includes("antigravity"))(
       const { f, tracker, statuses, outside, open, ownerStopped } =
         await owned();
       const id = f.nativeId();
+      activePhase = "tool-turn";
       // A tool turn.
       expect(f.proc.queueMessage({ text: "TOOL_TURN" }).success).toBe(true);
-      (await f.model.next()).tool("read_file", {
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).tool("read_file", {
         Path: join(f.project, "notes.txt"),
       });
-      (await f.model.next()).finish("TOOL_DONE");
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish("TOOL_DONE");
       await f.output("TOOL_DONE");
       await f.idle();
-      // A background command whose wake lands seconds after the turn.
+      activePhase = "wake-turn";
+      // A background command whose wake lands after the turn.
       expect(f.proc.queueMessage({ text: "WAKE_TURN" }).success).toBe(true);
-      (await f.model.next()).tool("run_command", {
-        CommandLine: "sleep 4; echo WAKE_BG_DONE",
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).tool("run_command", {
+        CommandLine: "sleep 1; echo WAKE_BG_DONE",
         WaitMsBeforeAsync: 100,
         toolSummary: "background",
       });
-      (await f.model.next()).finish("WAKE_TURN_DONE");
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish("WAKE_TURN_DONE");
       await f.output("WAKE_TURN_DONE");
       // Held (agy 1.5.15+), the wake lands inside the same turn.
       if (!antigravityHeldWakes()) await f.idle();
-      (await f.model.next()).finish("WAKE_REPLY");
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish("WAKE_REPLY");
       await f.output("WAKE_REPLY");
       await f.idle();
+      activePhase = "compact-turn";
       // A queued compaction verified by its checkpoint.
       expect(f.proc.queueMessage({ text: "BEFORE_COMPACT" }).success).toBe(
         true,
       );
-      const before = await f.model.next();
+      const before = await f.model.next(MODEL_NEXT_TIMEOUT_MS);
       const compact = {
         text: "/compact keep markers",
         tempId: "compact",
@@ -183,10 +260,10 @@ describe.skipIf(!providers.includes("antigravity"))(
       ).toBeUndefined();
       expect(f.proc.deferMessage(compact).success).toBe(true);
       before.finish("BEFORE_COMPACT_DONE");
-      (await f.model.next()).finish(
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish(
         "<analysis>a</analysis><summary>WRITER_SUMMARY</summary>",
       );
-      (await f.model.next()).finish("COMPACT_CONTINUE");
+      (await f.model.next(MODEL_NEXT_TIMEOUT_MS)).finish("COMPACT_CONTINUE");
       // agy answers the instructions as a turn; its checkpoint settles it.
       expect(await f.commandResult).toEqual({ handled: false });
       await f.message(
@@ -194,15 +271,17 @@ describe.skipIf(!providers.includes("antigravity"))(
           message.type === "system" && message.subtype === "compact_boundary",
       );
       await f.idle();
+      activePhase = "stop-turn";
       // A turn stopped while its reply streams, then quiet.
       expect(f.proc.queueMessage({ text: "STOP_TURN" }).success).toBe(true);
-      const stopped = await f.model.next();
+      const stopped = await f.model.next(MODEL_NEXT_TIMEOUT_MS);
       stopped.partial("STOP_PART ");
       await f.output("STOP_PART");
       await f.proc.interrupt();
       await stopped.cancelled;
       await f.idle();
       await new Promise((resolve) => setTimeout(resolve, 3_000));
+      activePhase = "owner-stopped-and-resume";
       // YA's owner closes (idle teardown and reload close it the same way),
       // and a client has the stopped conversation open.
       await ownerStopped();
@@ -215,7 +294,7 @@ describe.skipIf(!providers.includes("antigravity"))(
         nativeResumeSource: source,
         initialMessage: { text: "RESUMED_TURN" },
       });
-      (await f.model.next()).finish("RESUMED_DONE");
+      await answerPrompt(f, "RESUMED_TURN", "RESUMED_DONE");
       await f.output("RESUMED_DONE");
       await f.idle();
       await ownerStopped();
@@ -223,6 +302,7 @@ describe.skipIf(!providers.includes("antigravity"))(
       expect(statuses).toEqual([]);
       expect(tracker.isExternal(id)).toBe(false);
 
+      activePhase = "other-conversation";
       // Another agy in another conversation of the same store.
       const other = await outside();
       const y = await other.create();
@@ -230,6 +310,7 @@ describe.skipIf(!providers.includes("antigravity"))(
       await other.runtime.close();
       await handled();
       expect(tracker.isExternal(id)).toBe(false);
+      activePhase = "outside-turn";
       // Then a turn in this one: the open page's watch sees its log grow.
       const second = await outside();
       await second.resume(id);
@@ -247,6 +328,7 @@ describe.skipIf(!providers.includes("antigravity"))(
       );
       const { f, tracker, statuses, outside, ownerStopped } = await owned();
       const id = f.nativeId();
+      activePhase = "second-writer";
       const second = await outside();
       await second.resume(id);
       // YA's owner has been quiet for longer than its settle (agy sends a
@@ -255,8 +337,9 @@ describe.skipIf(!providers.includes("antigravity"))(
       await second.turn(id, "SECOND_WRITER");
       // The owner's own check at its next prompt sees the log grew while
       // it was idle, whatever the platform's watcher reported.
+      activePhase = "owner-turn";
       expect(f.proc.queueMessage({ text: "OWNER_TURN" }).success).toBe(true);
-      (await f.model.next()).finish("OWNER_DONE");
+      await answerPrompt(f, "OWNER_TURN", "OWNER_DONE");
       await f.output("OWNER_DONE");
       await f.idle();
       expect(foreign).toHaveBeenCalled();
@@ -275,6 +358,7 @@ describe.skipIf(!providers.includes("antigravity"))(
       await ownerStopped();
       await handled();
       expect(tracker.isExternal(id)).toBe(false);
+      activePhase = "second-after-stop";
       await second.turn(id, "SECOND_AFTER_STOP");
       await second.runtime.close();
       await vi.waitFor(() => expect(tracker.isExternal(id)).toBe(true), {
@@ -294,7 +378,7 @@ describe.skipIf(!providers.includes("antigravity"))(
       const id = f.nativeId();
       const turn = async (text: string) => {
         expect(f.proc.queueMessage({ text }).success).toBe(true);
-        (await f.model.next()).finish(`${text}_DONE`);
+        await answerPrompt(f, text, `${text}_DONE`);
         await f.output(`${text}_DONE`);
         await f.idle();
       };

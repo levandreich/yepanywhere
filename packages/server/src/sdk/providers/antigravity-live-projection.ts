@@ -1,4 +1,7 @@
-import { PROCESS_REPLAY_RETENTION_MS } from "../../supervisor/replay-window.js";
+import {
+  PROCESS_REPLAY_BUCKET_MS,
+  PROCESS_REPLAY_RETENTION_MS,
+} from "../../supervisor/replay-window.js";
 import type { ContextUsage } from "../../supervisor/types.js";
 import type { SDKMessage } from "../types.js";
 import type { AntigravityLogBoundary } from "./antigravity-owners.js";
@@ -33,7 +36,8 @@ const limits = {
    * replay buckets rotate on a timer, so every row before it has left them
    * by then unless the event loop stalled that long.
    */
-  splitAgeMs: PROCESS_REPLAY_RETENTION_MS + 5_000,
+  splitAgeMs:
+    PROCESS_REPLAY_RETENTION_MS + Math.min(5_000, PROCESS_REPLAY_BUCKET_MS),
 };
 const DEFAULT_LIMITS = { ...limits };
 
@@ -195,6 +199,9 @@ function storedCopy(
   const skeleton: SDKMessage = {
     type: message.type,
     ...(message.uuid ? { uuid: message.uuid } : {}),
+    ...(message.inputMessageIds
+      ? { inputMessageIds: message.inputMessageIds }
+      : {}),
     ...(message.session_id ? { session_id: message.session_id } : {}),
     ...(message.timestamp ? { timestamp: message.timestamp } : {}),
     message: body as SDKMessage["message"],
@@ -318,9 +325,13 @@ export class AntigravityLiveProjection {
     if (!id) throw new Error("Antigravity projection requires a message ID");
     // An update for a row that left memory adds nothing back.
     if (this.retired(id)) return;
-    const stored = storedCopy(message, sizeOf(message), limits.capBytes);
-    const bytes = stored.bytes;
     const previous = this.rows.get(id);
+    const normalized =
+      !message.timestamp && previous?.message.timestamp
+        ? { ...message, timestamp: previous.message.timestamp }
+        : message;
+    const stored = storedCopy(normalized, sizeOf(normalized), limits.capBytes);
+    const bytes = stored.bytes;
     this.bytes += bytes - (previous?.bytes ?? 0);
     this.rows.set(id, {
       message: stored.message,

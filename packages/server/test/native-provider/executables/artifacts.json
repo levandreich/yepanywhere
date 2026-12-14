@@ -1,38 +1,38 @@
 {
   "antigravity": {
-    "version": "1.5.21",
+    "version": "1.5.30",
     "executable": "agy",
     "source": "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests",
     "platforms": {
       "darwin-arm64": {
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/darwin-arm/cli_mac_arm64.tar.gz",
-        "sha512": "57774b4dfe6450f0be611f108fb5321d821291631fcee9372f4630d373426a41085b22883c4b33540f28e9b666b64a4dc21b45f42059223ec373e5ed1ef288fe"
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/darwin-arm/cli_mac_arm64.tar.gz",
+        "sha512": "e6fcb2c45c73fb3865dd7e15c41a42d93c2d20133dd99899f74e369f9e2580a40cd42b231c047948e2d41aef7400808a6a64b65002a321a5ae330f6c64c039c6"
       },
       "darwin-x64": {
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/darwin-x64/cli_mac_x64.tar.gz",
-        "sha512": "1127942c313690d61522fcb7f23d33b4763e04a6ec0bfae3a79a1fb00bdc529f11b82223f74b4edc57a870381ccc295258a0f352a0b3d1adb6685644b43f9e8e"
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/darwin-x64/cli_mac_x64.tar.gz",
+        "sha512": "8ac994f0f24e0817e5641ebfd51517d392f629570f8462cbdbc08a26df79609bdc939806670ce1e10fa0dd44d1e26f528b85f4fffd3b5812088cca99cbfadfec"
       },
       "linux-x64": {
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/linux-x64/cli_linux_x64.tar.gz",
-        "sha512": "bc704c0539f15dcf6f9b0661a68a2a5c18d63ef5e87061b677200e0c2f44cb93ab8920fd3db609cd54b061559620734955112fdc64900ddaa7c48ad621dc06ae"
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz",
+        "sha512": "de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868"
       },
       "linux-arm64": {
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.21-6662629461196800/linux-arm/cli_linux_arm64.tar.gz",
-        "sha512": "1a8bba2c2a1397b614be1df2101c5dad3f238a56332831ff464079ddafa1e893f6b5a68fb05a0f316e50ae4b5297acba93c1ddef230bcfe1192d23c14c49623d"
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-arm/cli_linux_arm64.tar.gz",
+        "sha512": "9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83"
       }
     }
   },
   "grok": {
-    "version": "1.0.92",
+    "version": "1.0.106",
     "source": "https://x.ai/cli/install.sh",
     "platforms": {
       "darwin-arm64": {
-        "url": "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.0.92-macos-aarch64.gz",
-        "sha256": "a9b24dccb42794245fc2ff9c4933fd33ca3fb917fca774e27c627094cd603aef"
+        "url": "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.0.106-macos-aarch64.gz",
+        "sha256": "a9fa3a41963b573a37cd0667278deea3c2f713e070926baa933516e6057d1f28"
       },
       "linux-x64": {
-        "url": "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.0.92-linux-x86_64.gz",
-        "sha256": "34e6ee11e2da9ed32715e9eb78d7e620dc31b5e63303bc91f2f9bb7a985c7db5"
+        "url": "https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.0.106-linux-x86_64.gz",
+        "sha256": "36ab53f0c7e602cc61ef19dedea66ea33d7b104e229d1355e35f2da195a7d9a4"
       }
     },
     "executable": "grok"

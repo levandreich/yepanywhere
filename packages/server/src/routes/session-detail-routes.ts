@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { performance } from "node:perf_hooks";
 import {
   type DurableLocalCommandMessage,
@@ -37,6 +37,7 @@ import type { ClearloopService } from "../services/ClearloopService.js";
 import type { ModelInfoService } from "../services/ModelInfoService.js";
 import type { SessionQueuePersistenceService } from "../services/SessionQueuePersistenceService.js";
 import { BoundSessionReads } from "../sessions/bound-session-reader.js";
+import { readAntigravityLatestTerminalStatus } from "../sessions/antigravity-runtime-status.js";
 import { readCodexHardwareKeyStatus } from "../sessions/codex-hardware-key-status.js";
 import type { NestedHarnessRelationshipService } from "../sessions/NestedHarnessRelationshipService.js";
 import {
@@ -102,6 +103,8 @@ import {
   providerResolutionDeps,
 } from "./session-provider-resolution.js";
 import { sessionQueueSummaries } from "./session-queue-summaries.js";
+import { recentSupportedCommands } from "./recent-slash-commands.js";
+import { sharedConcurrentGet } from "./shared-concurrent-get.js";
 import {
   extractContextUsageFromSDKMessages,
   sdkMessagesToClientMessages,
@@ -128,11 +131,16 @@ export async function getSessionSlashCommands(
   process: Process | undefined,
   provider: ProviderName | undefined,
   metadata: SessionMetadata | undefined,
+  /** "recent" serves a polled read without waiting on the provider. */
+  freshness: "fresh" | "recent" = "fresh",
 ) {
   let commands = getStaticSlashCommandsForProvider(provider);
   if (process?.supportsDynamicCommands) {
     try {
-      commands = (await process.supportedCommands()) ?? commands;
+      commands =
+        (await (freshness === "recent"
+          ? recentSupportedCommands(process)
+          : process.supportedCommands())) ?? commands;
     } catch (error) {
       getLogger().warn(
         {
@@ -467,7 +475,12 @@ export function registerSessionDetailRoute(
   //   ?tailTurns=<n> - recent-turn selector within the authorized history scope
   //   ?tailFrom=<id> - start selector within the authorized history scope
   //   ?fullHistory=1 - explicitly authorize selectors to inspect full history
-  routes.get("/projects/:projectId/sessions/:sessionId", async (c) => {
+  const readSessionDetail = async (
+    c: Context<
+      Record<string, never>,
+      "/projects/:projectId/sessions/:sessionId"
+    >,
+  ): Promise<Response> => {
     const requestStartMs = performance.now();
     const projectId = c.req.param("projectId");
     const sessionId = c.req.param("sessionId");
@@ -708,10 +721,13 @@ export function registerSessionDetailRoute(
       deps.supervisor.getProviderRuntimeStatusForSession?.(sessionId) ??
       process?.getProviderRuntimeStatus() ??
       (!publicShare &&
-      session?.provider === "codex" &&
       nativeSource?.native &&
       (!process || process.state.type === "idle")
-        ? await readCodexHardwareKeyStatus(nativeSource.native)
+        ? session?.provider === "codex"
+          ? await readCodexHardwareKeyStatus(nativeSource.native)
+          : session?.provider === "antigravity"
+            ? readAntigravityLatestTerminalStatus(nativeSource.native)
+            : null
         : null);
 
     // Get available slash commands (for "/" button and typed slash menu)
@@ -726,6 +742,7 @@ export function registerSessionDetailRoute(
         metadataProvider ??
         project.provider,
       deps.sessionMetadataService?.getMetadata(sessionId),
+      "recent",
     );
     const deferredMessages = sessionQueueSummaries(deps, sessionId, process);
     const providerChildren = projectProviderChildren(
@@ -1404,5 +1421,9 @@ export function registerSessionDetailRoute(
       ...(paginationInfo && { pagination: paginationInfo }),
       ...(deferredMessages.length > 0 ? { deferredMessages } : {}),
     });
-  });
+  };
+  routes.get(
+    "/projects/:projectId/sessions/:sessionId",
+    sharedConcurrentGet(readSessionDetail),
+  );
 }

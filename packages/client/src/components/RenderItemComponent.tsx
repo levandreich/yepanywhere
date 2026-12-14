@@ -600,6 +600,7 @@ export const RenderItemComponent = memo(function RenderItemComponent({
                 text={item.text}
                 isStreaming={item.isStreaming}
                 abortedMidStream={item.abortedMidStream}
+                isProgressSummary={item.isProgressSummary}
                 augmentHtml={item.augmentHtml}
                 projectPathLinks={item.projectPathLinks}
                 renderItemId={item.id}

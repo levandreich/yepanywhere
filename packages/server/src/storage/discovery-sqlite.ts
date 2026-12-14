@@ -1,3 +1,6 @@
+import { SCHEDULE_RUN_SCOPE_SCHEMA } from "./migrations/046-schedule-run-scope.js";
+import { SCHEDULES_SCHEMA } from "../schedules/index.js";
+import { PROJECT_RESOLVED_PATH_SCHEMA } from "./migrations/044-project-resolved-path.js";
 import { JIRA_CLOUD_BROWSE_ALIASES } from "./migrations/043-jira-cloud-browse-aliases.js";
 import { SESSION_API_COLLECTION_SCHEMA } from "./migrations/042-session-api-collection.js";
 import { RECENT_SOURCE_TITLE_SCHEMA } from "./migrations/041-recent-source-title.js";
@@ -107,6 +110,9 @@ export const DISCOVERY_MIGRATIONS: readonly DiscoveryMigration[] = [
   { version: 41, sql: RECENT_SOURCE_TITLE_SCHEMA },
   { version: 42, sql: SESSION_API_COLLECTION_SCHEMA },
   { version: 43, sql: JIRA_CLOUD_BROWSE_ALIASES },
+  { version: 44, sql: PROJECT_RESOLVED_PATH_SCHEMA },
+  { version: 45, sql: SCHEDULES_SCHEMA },
+  { version: 46, sql: SCHEDULE_RUN_SCOPE_SCHEMA },
 ];
 
 /** Construct fixtures with the actual historical schema, never a parallel SQL copy. */

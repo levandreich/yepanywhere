@@ -269,6 +269,8 @@ export type ProviderRuntimeStatus =
       kind: "terminal";
       provider: ProviderName;
       reason: ProviderRuntimeRetryReason;
+      /** Structured provider HTTP status; absent on older servers. */
+      httpStatus?: number;
       message: string;
       occurredAt: string;
       source: string;
@@ -368,7 +370,7 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000;
 export const CODEX_DEFAULT_CONTEXT_WINDOW = 258_000;
 /** GPT-5.6 Sol, Terra, and Luna context window in Codex 0.144.6+. */
 export const CODEX_GPT56_CONTEXT_WINDOW = 272_000;
-/** GPT-6 Astra (Codex 0.153.3+), Sol, and Luna (0.156.1+) context window. */
+/** GPT-6 Astra (Codex 0.153.3+), Sol, Luna (0.156.1+), and GPT-6.2/6.3 Astra context window. */
 export const CODEX_GPT6_CONTEXT_WINDOW = 272_000;
 /** GPT-6.2 Sol and GPT-6.1 Sol in the Codex 0.170.0 bundled catalog. */
 export const CODEX_SOL_500K_CONTEXT_WINDOW = 500_000;
@@ -459,7 +461,7 @@ export function getModelContextWindow(
 
   if (/(?:^|[./])gpt-6\.2-sol$/u.test(lowerModel))
     return CODEX_SOL_500K_CONTEXT_WINDOW;
-  if (/(?:^|[./])gpt-6\.2-astra$/u.test(lowerModel))
+  if (/(?:^|[./])gpt-6\.[23]-astra$/u.test(lowerModel))
     return CODEX_GPT6_CONTEXT_WINDOW;
 
   if (lowerModel.includes("gpt-6-")) {
@@ -1176,6 +1178,33 @@ function isQueueOperationEntry(value: Record<string, unknown>): boolean {
 
 function isMetadataEntry(value: Record<string, unknown>): boolean {
   switch (value.type) {
+    case "session-owner":
+      return hasStringFields(
+        value,
+        "sessionId",
+        "accountUuid",
+        "organizationUuid",
+      );
+    case "tools-used":
+      return (
+        typeof value.sessionId === "string" &&
+        Array.isArray(value.tools) &&
+        value.tools.every((tool) => typeof tool === "string")
+      );
+    case "api-request":
+      return hasStringFields(
+        value,
+        "sessionId",
+        "id",
+        "timestamp",
+        "shapeHash",
+      );
+    case "api-request-shape":
+      return hasStringFields(value, "sessionId", "shapeHash", "timestamp");
+    case "api-request-blob":
+      return hasStringFields(value, "sessionId", "hash");
+    case "api-request-route":
+      return hasStringFields(value, "sessionId", "provider");
     case "custom-title":
       return hasStringFields(value, "sessionId", "customTitle");
     case "ai-title":

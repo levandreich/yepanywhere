@@ -1,4 +1,6 @@
 import { inspectApiSession } from "./session-inspection.js";
+import { createSessionStateSubscriber } from "./session-follow.js";
+import type { EventBus } from "../watcher/EventBus.js";
 import { describeBackingStore } from "./backing-store.js";
 import { selectionSchema } from "./selection-contracts.js";
 import type { Supervisor } from "../supervisor/Supervisor.js";
@@ -15,11 +17,32 @@ import {
 } from "../sessions/catalog-types.js";
 import type { RetainedSessionQuery } from "../services/retained-session-query.js";
 import type { AgentProvider } from "../sdk/providers/types.js";
+import { getAllProviders } from "../sdk/providers/index.js";
 import type { ApiSession } from "./contracts.js";
 import type { CoreApiSources } from "./service.js";
 import { apiSessionState } from "./owned-sessions.js";
 import { compactionContinuesWithInstructions } from "../routes/session-input-admission.js";
-import { isClaudeProviderName, isYaSessionId } from "@yep-anywhere/shared";
+import {
+  type AgentAuthRouterOverview,
+  isClaudeProviderName,
+  isYaSessionId,
+} from "@yep-anywhere/shared";
+
+/** The injected provider, or every registered one, narrowed to those enabled. */
+export function configuredApiProviders(options: {
+  provider?: AgentProvider | null;
+  enabledProviders?: string[];
+}) {
+  const providers =
+    options.provider === null
+      ? []
+      : options.provider
+        ? [options.provider]
+        : getAllProviders();
+  return options.enabledProviders?.length
+    ? providers.filter((p) => options.enabledProviders!.includes(p.name))
+    : providers;
+}
 
 export function productionApiSources(deps: {
   scanner: Pick<ProjectScanner, "readRetainedProjects">;
@@ -41,6 +64,7 @@ export function productionApiSources(deps: {
       Pick<AgentProvider, "getAvailableModels" | "getModelCatalogStatus">
     >)[];
   supervisor?: Pick<Supervisor, "getProcessForSession">;
+  eventBus?: Pick<EventBus, "subscribe">;
   agentAuthRouter?: Pick<AgentAuthRouter, "selection">;
   sessionState?: (sessionId: string) => string;
   ownedSessions?: () => readonly import("./contracts.js").ApiSession[];
@@ -227,15 +251,30 @@ export function productionApiSources(deps: {
           ? {
               observedAt: overview.observedAt,
               serviceTierSelection: overview.serviceTierSelection,
+              creditsSelection: overview.creditsSelection,
+              sessionSizeSelection: overview.sessionSizeSelection,
               policies:
                 overview.policies ??
                 overview.supportedPolicies?.map((id) => ({ id, label: id })),
               pools: overview.pools.filter(
                 (pool) => pool.provider === query.provider,
               ),
-              accounts: overview.accounts.filter(
-                (account) => account.provider === query.provider,
-              ),
+              accounts: overview.accounts
+                .filter((account) => account.provider === query.provider)
+                .map(({ quota, creditUse, ...rest }) => {
+                  // Credit fields come only from the sanitized quota read.
+                  const { credits: _raw, ...account } = rest as typeof rest & {
+                    credits?: unknown;
+                  };
+                  const credits = routerCredits(quota);
+                  return {
+                    ...account,
+                    ...(creditUse === "on-request" || creditUse === "blocked"
+                      ? { creditUse }
+                      : {}),
+                    ...(credits ? { credits } : {}),
+                  };
+                }),
             }
           : {}),
       });
@@ -321,6 +360,44 @@ export function productionApiSources(deps: {
         },
       }));
     },
+    subscribeSession: createSessionStateSubscriber({
+      supervisor: deps.supervisor,
+      eventBus: deps.eventBus,
+    }),
     hiddenProjects: deps.hiddenProjects,
+  };
+}
+
+/**
+ * A router account's credit read, rebuilt field by field: the paired router is
+ * outside this server, so a malformed row is dropped instead of failing the
+ * whole selection response.
+ */
+function routerCredits(
+  quota: AgentAuthRouterOverview["accounts"][number]["quota"],
+) {
+  const credits = quota?.credits as Record<string, unknown> | undefined;
+  if (
+    !quota ||
+    !credits ||
+    typeof credits.hasCredits !== "boolean" ||
+    typeof credits.unlimited !== "boolean" ||
+    typeof credits.spendControlReached !== "boolean"
+  )
+    return undefined;
+  const observedAt = quota.ordinaryUsageObservedAt ?? quota.observedAt;
+  return {
+    hasCredits: credits.hasCredits,
+    unlimited: credits.unlimited,
+    spendControlReached: credits.spendControlReached,
+    balance:
+      typeof credits.balance === "string" &&
+      /^-?\d{1,15}(\.\d{1,12})?$/.test(credits.balance)
+        ? credits.balance
+        : null,
+    ...(typeof quota.ordinaryUsageAllowed === "boolean"
+      ? { includedUsageAllowed: quota.ordinaryUsageAllowed }
+      : {}),
+    observedAt: typeof observedAt === "string" ? observedAt : "",
   };
 }

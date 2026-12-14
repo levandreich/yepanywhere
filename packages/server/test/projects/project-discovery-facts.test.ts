@@ -5,6 +5,7 @@ import {
   mkdtemp,
   realpath,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -386,6 +387,39 @@ it("retained consumers do not schedule a delayed full discovery after an accepte
   }
 });
 
+it("a running Codex subagent's writes do not revoke accepted inventory, while a new session still does", async () => {
+  const world = await setup();
+  await scanner.getProject(encodeProjectId(world.path));
+  const revoked = vi.spyOn(scanner, "invalidateCache");
+  const rollout = async (name: string, payload: Record<string, unknown>) => {
+    const file = join(
+      world.codexRoot,
+      `rollout-2026-01-02T00-00-00-${name}.jsonl`,
+    );
+    await writeFile(
+      file,
+      `${JSON.stringify({
+        type: "session_meta",
+        timestamp: "2026-01-02T00:00:00.000Z",
+        payload: { cwd: world.path, ...payload },
+      })}\n`,
+    );
+    world.event("codex", file);
+    await scanner.getProject(encodeProjectId(world.path));
+  };
+
+  await rollout("11111111-1111-4111-8111-111111111111", {
+    id: "11111111-1111-4111-8111-111111111111",
+    source: { subagent: { thread_spawn: { parent_thread_id: id, depth: 1 } } },
+  });
+  expect(revoked).not.toHaveBeenCalled();
+
+  await rollout("22222222-2222-4222-8222-222222222222", {
+    id: "22222222-2222-4222-8222-222222222222",
+  });
+  expect(revoked).toHaveBeenCalled();
+});
+
 it("malformed derived retention rebuilds from native files instead of poisoning initialization", async () => {
   const world = await setup();
   await collections.dispose();
@@ -603,3 +637,47 @@ it("membership lookup uses the file path as its leading SQL search key", async (
     plan.finalize();
   }
 });
+
+it.skipIf(process.platform === "win32")(
+  "indexes resolved_identity_key in project_discovery_facts for symlinked projects",
+  async () => {
+    const world = await setup();
+    const targetDir = join(root, "physical-target");
+    const linkDir = join(root, "symlink-alias");
+    await mkdir(targetDir, { recursive: true });
+    await symlink(targetDir, linkDir, "dir");
+
+    // Seed a legacy/provider project whose stored path is the symlink.
+    const linkCodexFile = join(
+      root,
+      "codex",
+      "rollout-2026-04-02T10-00-00-22222222-2222-4222-8222-222222222222.jsonl",
+    );
+    await writeFile(
+      linkCodexFile,
+      `${JSON.stringify({
+        type: "session_meta",
+        timestamp: "2026-04-02T10:00:00.000Z",
+        payload: {
+          id: "22222222-2222-4222-8222-222222222222",
+          cwd: linkDir,
+          timestamp: "2026-04-02T10:00:00.000Z",
+        },
+      })}\n`,
+    );
+    world.observationEpoch(2);
+    scanner.invalidateCache();
+    await scanner.refreshRetainedProjects();
+    await collections.refresh();
+    const listed = await scanner.listProjects();
+    const linkProject = listed.find((p) => p.path === linkDir);
+    expect(linkProject?.resolvedPath).toBe(targetDir);
+
+    // Lookup by the resolved target's projectId finds the symlinked project via SQLite.
+    const foundByResolved = await scanner.getProject(
+      encodeProjectId(targetDir),
+    );
+    expect(foundByResolved?.path).toBe(linkDir);
+    expect(foundByResolved?.resolvedPath).toBe(targetDir);
+  },
+);

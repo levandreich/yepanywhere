@@ -58,7 +58,8 @@
     "build:bundle": "tsx scripts/build-bundle.ts",
     "build:stable": "pnpm --filter client build:stable",
     "typecheck": "pnpm --filter shared build && pnpm -r --filter=!@yep-anywhere/android --filter=!@yep-anywhere/browser-extension --filter=!@yep-anywhere/native-test-executables exec tsc --noEmit && pnpm test:typecheck && pnpm tools:typecheck && pnpm e2e:typecheck",
-    "test": "node --test scripts/perf-repro/active-session-metrics.test.mjs scripts/perf-repro/transcript-browser-metrics.test.mjs artifact-host/host.test.mjs packages/mobile-core/scripts/sodium.test.mjs packages/client/e2e/lifecycle-study/network-gate.checks.mjs packages/client/e2e/lifecycle-study/acceptance.checks.mjs packages/android-host/test/profile.test.mjs && pnpm -r --filter=!@yep-anywhere/android test",
+    "verify": "node scripts/verify-touched.mjs",
+    "test": "node --test scripts/verify-touched.test.mjs scripts/perf-repro/active-session-metrics.test.mjs scripts/perf-repro/transcript-browser-metrics.test.mjs artifact-host/host.test.mjs packages/mobile-core/scripts/sodium.test.mjs packages/client/e2e/lifecycle-study/network-gate.checks.mjs packages/client/e2e/lifecycle-study/acceptance.checks.mjs packages/android-host/test/profile.test.mjs && pnpm -r --filter=!@yep-anywhere/android test",
     "test:providers": "pnpm --filter @yep-anywhere/server test test/native-provider",
     "test:package": "node scripts/agent-self-package-smoke.mjs --release --artifact-dir=dist/npm-release",
     "test:e2e": "pnpm --filter client test:e2e",
@@ -112,18 +113,18 @@
   },
   "yepAnywhere": {
     "codexCli": {
-      "expectedVersion": "0.173.0",
-      "compatibleThroughVersion": "0.173.0"
+      "expectedVersion": "0.175.0",
+      "compatibleThroughVersion": "0.175.0"
     },
     "claudeCode": {
-      "compatibleThroughVersion": "2.1.334",
-      "claudeAgentSdkVersion": "0.3.334"
+      "compatibleThroughVersion": "2.1.340",
+      "claudeAgentSdkVersion": "0.3.340"
     },
     "piCli": {
-      "compatibleThroughVersion": "1.6.0"
+      "compatibleThroughVersion": "1.8.0"
     },
     "grokCli": {
-      "compatibleThroughVersion": "1.0.92"
+      "compatibleThroughVersion": "1.0.106"
     }
   },
   "dependencies": {

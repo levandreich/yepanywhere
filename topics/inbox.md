@@ -175,21 +175,24 @@ client loads older history when needed, scrolls to the rendered turn, then
 acknowledges that exact ID with `nonHumanUserTurnMessageId` on the existing
 mark-seen request. The flag disappears across the sidebar and Inbox together.
 A normal mark-seen request does not acknowledge a delivery; an old-turn acknowledgement
-cannot erase a newer delivery. A missing/unrenderable turn or failed
-acknowledgement keeps the receipt and reports an error. A request that names a
-turn is answered with `acknowledged`, true only when that exact receipt was
-cleared, so a client learns that a stale or unknown id left the flag standing;
-a request that names none omits the field, as does a server predating it. There is no permanent
-quiet flag after acknowledgement and no separate entry for every delivery.
+cannot erase a newer delivery. A missing/unrenderable turn or failed acknowledgement keeps the receipt and
+reports an error; an unavailable-turn toast offers an explicit Dismiss action
+that acknowledges that exact ID so stuck receipts can still be cleared. A
+request that names a turn is answered with `acknowledged`, true only when that
+exact receipt was cleared, so a client learns that a stale or unknown id left
+the flag standing; a request that names none omits the field, as does a server
+predating it. There is no permanent quiet flag after acknowledgement and no
+separate entry for every delivery.
 
 Without the capability, clients show no delivery flag and send no delivery
 acknowledgement field. The server must be updated for delivery tracking;
 surviving provider workers retain their original adapter code until replaced.
 Exact links also depend on stable live-to-saved user-message identity. Claude
-UUIDs and Codex `clientUserMessageId` provide it. Pi's saved node IDs and
-Antigravity's saved step IDs can differ from YA's delivery UUID. A failed
-lookup leaves the receipt pending. See
-[provider user-turn identity](../gaps/provider-user-turn-durable-identity.md).
+UUIDs, Codex `clientUserMessageId`, and Antigravity's verified `USER_INPUT`
+step ID (`<conversationId>:step-<n>`, upgraded once the live prompt's step is
+confirmed in `transcript.jsonl`) provide it. Pi's saved node IDs can still
+differ from YA's delivery UUID. A failed lookup leaves the receipt pending until
+dismissed. See [provider user-turn identity](../gaps/provider-user-turn-durable-identity.md).
 
 ## Startup Snapshot And Progressive Reconciliation
 
@@ -334,11 +337,26 @@ A retained collection read compares last-seen against the catalog row's
 `updatedAt`, and catalog rows are built for exactly the sessions the index
 cannot answer for — any append leaves a session dirty for a beat. A file-backed
 catalog family therefore needs a content-derived timestamp of its own for that
-window: Codex uses its rollout activity time, and Claude uses a bounded tail
-read for the latest `user`/`assistant` row. Storage time is the last resort,
-not the default, because Claude writes a `last-prompt` metadata row at
-shutdown and an idle reap would otherwise publish that moment as content
-recency. See
+window: Codex uses its rollout activity time, Claude uses a bounded tail
+read for the latest `user`/`assistant` row, and Antigravity uses the latest of
+`conversation_summaries.last_modified_time`, `last_user_input_time`, and a
+non-empty `brain/<id>/.system_generated/logs/transcript_full.jsonl` mtime
+(anchored to the physical store, never reading the log). Antigravity ignores
+0-byte `.db-wal` sidecars (which `agy` creates when reopening closed databases
+in WAL mode during startup summary reconciliation, resume, or load) and falls
+back to `.db` or non-empty `.db-wal`
+mtime only when no content timestamp exists yet (such as never-prompted
+`0001-01-01` sentinel rows). Storage time is the last resort, not the default,
+because Claude writes a `last-prompt` metadata row at shutdown and `agy`
+checkpoints `.db` 30 seconds after a turn, ticks idle WAL mtimes, and creates
+0-byte `.db-wal` files on startup; using storage mtime would otherwise publish
+those housekeeping touches as content recency. For Antigravity, an unlogged
+`ERROR_MESSAGE` step (such as `QUOTA_EXHAUSTED`) still advances recency when
+`conversation_summaries.last_modified_time` is current, and `step_count` in
+`sourceVersion` tracks the summary change; if the summary lags behind the log,
+the triggering user prompt in `transcript_full.jsonl` and live
+`Process.lastProviderContentTime` remain the freshness sources rather than
+falling back to SQLite mtimes. See
 [`2026-07-06-claude-idle-reap-mtime-unread.md`](../docs/project/2026-07-06-claude-idle-reap-mtime-unread.md).
 
 ## Project Queue Visibility
@@ -357,3 +375,46 @@ Projects page with that item highlighted, and labels `New session` beside the
 
 These client-side queue rows and decorations make Inbox more informative, but
 they do not change the server tiering contract.
+
+## Card Actions And Multi-Select
+
+Card-mode session rows across single-host Inbox, merged Multi-Host Inbox, and
+All Sessions place their row actions in a quiet top-right cluster aligned with
+the title line, keeping the bottom metadata/model row at full width:
+
+- The `⋯` row menu trigger stays visibly tappable at subdued contrast on both
+  desktop and touch (turning full-contrast on hover, focus, or while open),
+  including on older servers that omit `modelConfig`. Compact sidebar rows keep
+  their hover-only overlay and touch long-press menu behavior.
+- Cross-session delivery envelopes (`nonHumanUserTurn`) on card rows sit inside
+  that top-right cluster beside `⋯` rather than outside the card, so cards keep
+  a uniform right edge.
+- Single-host and merged Multi-Host Inbox support on-demand multi-select via a
+  toolbar **Select** / **Done** toggle, a desktop hover-revealed select button
+  beside `⋯` (two-step triage, no one-click mark-read button), the `⋯` menu's
+  **Select** item, or a touch long-press on a session card. Mouse long-press is
+  not used, and native link right-click remains untouched.
+- While selection mode is active, checkboxes appear on selectable session rows
+  (non-session Project Queue and Review Outcome items remain unselectable),
+  clicking or tapping a card toggles its selection (with Shift-click range
+  selection on desktop), Escape exits selection mode when no dialog or menu is
+  open, and each tier header exposes **Select tier** / **Select rest** /
+  **Deselect tier**.
+- Live updates or filter changes prune vanished or hidden rows from the active
+  selection so bulk actions never mutate out-of-view sessions.
+- The bottom `BulkActionBar` prioritizes **Mark read** as the primary action on
+  Inbox and collapses Star/Unstar into one toggle so narrow mobile viewports
+  stay uncrowded. Marking sessions read removes rows whose tier requires unread
+  state (`Unread (8h)`, `Unread (24h)`) while keeping `Recent Activity`,
+  `Active`, `Background`, and `Needs Attention` rows in place with read styling.
+- Completing a bulk action clears selection, exits selection mode, and presents
+  a persistent dismissible **Undo** `Banner` above the tiers (used instead of a
+  timed toast so the undo action stays reachable after rows disappear from the
+  page) that restores the succeeded sessions' prior read, star, or archive
+  state. Partial batch failures retain only failed rows selected, still record
+  Undo for every session that succeeded, and report the failure count. Bulk
+  archiving a selection that includes any `Needs Attention`, `Active`, or
+  `Background` session asks for confirmation first because archiving aborts
+  running provider processes.
+- On merged Multi-Host Inbox, per-row menu writes and bulk actions dispatch to
+  each row's own host runtime rather than the shell's current source.

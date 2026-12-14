@@ -86,8 +86,14 @@ import {
 } from "./antigravity-usage.js";
 import * as compaction from "./antigravity-compaction.js";
 import { AntigravityContextMeter } from "./antigravity-context-usage.js";
+import {
+  handleAntigravityElicitation,
+  handleAntigravityPermission,
+} from "./antigravity-elicitation.js";
 import { AntigravityModeControl } from "./antigravity-permission-mode.js";
 import { AntigravitySubagentTracker } from "./antigravity-subagent-tracker.js";
+import type { AntigravityAskQuestionOutcome } from "../../sessions/antigravity-ask-question.js";
+import { publishUnloggedAntigravityTurnErrors } from "../../sessions/antigravity-db-errors.js";
 import { readAntigravityMetadata } from "../../sessions/antigravity-metadata.js";
 import type {
   AntigravityTranscriptPosition,
@@ -461,97 +467,6 @@ export class AntigravityProvider implements AgentProvider {
     };
   }
 
-  /**
-   * Asks while both the session and the request are live. The listeners on
-   * the long-lived session signal are removed when the answer settles, so a
-   * completed approval is not retained for the session's lifetime (as an
-   * `AbortSignal.any` composite with a live source would be).
-   */
-  private async permissionUntil(
-    params: Record<string, unknown>,
-    options: StartSessionOptions,
-    session: AbortSignal,
-    request: AbortSignal,
-  ): Promise<unknown> {
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    if (session.aborted || request.aborted) abort();
-    session.addEventListener("abort", abort, { once: true });
-    request.addEventListener("abort", abort, { once: true });
-    try {
-      return await this.permission(params, options, controller.signal);
-    } finally {
-      session.removeEventListener("abort", abort);
-      request.removeEventListener("abort", abort);
-    }
-  }
-
-  private async permission(
-    params: Record<string, unknown>,
-    options: StartSessionOptions,
-    signal: AbortSignal,
-  ): Promise<unknown> {
-    const cancelled = { outcome: { outcome: "cancelled" } };
-    if (signal.aborted || !options.onToolApproval) return cancelled;
-    const tool = params.toolCall as {
-      toolCallId: string;
-      title?: string;
-      rawInput?: unknown;
-    };
-    const choices = params.options as Array<{
-      optionId: string;
-      name: string;
-      kind: string;
-    }>;
-    if (!tool || !Array.isArray(choices)) return cancelled;
-    const question = tool.toolCallId.startsWith("interaction_");
-    const prompt = tool.title || "Choose an option";
-    const result = await options.onToolApproval(
-      question ? "AskUserQuestion" : tool.title || "Antigravity tool",
-      question
-        ? {
-            questions: [
-              {
-                question: prompt,
-                header: "Question",
-                multiSelect: false,
-                allowCustomAnswer: false,
-                options: choices.map((choice) => ({
-                  label: choice.name,
-                  description: choice.name,
-                })),
-              },
-            ],
-          }
-        : { ...tool, input: tool.rawInput },
-      { signal },
-    );
-    if (signal.aborted) return cancelled;
-    let choice: (typeof choices)[number] | undefined;
-    if (question && result.behavior === "allow") {
-      const answers = (
-        result.updatedInput as
-          | { answers?: Record<string, string | string[]> }
-          | undefined
-      )?.answers;
-      const answer = answers?.[prompt];
-      const label = Array.isArray(answer) ? answer[0] : answer;
-      choice = choices.find(
-        (entry) => entry.name === label || entry.optionId === label,
-      );
-    } else if (!question) {
-      // Never invent option IDs or expand Allow once to Allow always.
-      choice = choices.find(
-        (entry) =>
-          entry.kind ===
-          (result.behavior === "allow" ? "allow_once" : "reject_once"),
-      );
-    }
-    return choice
-      ? { outcome: { outcome: "selected", optionId: choice.optionId } }
-      : cancelled;
-  }
-
   private async *run(
     runtime: AntigravityRuntime,
     queue: MessageQueue,
@@ -672,8 +587,27 @@ export class AntigravityProvider implements AgentProvider {
           launchEnvironment,
         );
       }
+      const askQuestionOutcomes = new Map<
+        string,
+        AntigravityAskQuestionOutcome
+      >();
       runtime.onPermission = (params, requestSignal) =>
-        this.permissionUntil(params, options, signal, requestSignal);
+        handleAntigravityPermission(params, options, signal, requestSignal);
+      runtime.onElicitation = (params, requestSignal) =>
+        handleAntigravityElicitation(
+          params,
+          options,
+          signal,
+          requestSignal,
+          (toolCallId, outcome) => {
+            askQuestionOutcomes.set(toolCallId, outcome);
+            while (askQuestionOutcomes.size > 64) {
+              askQuestionOutcomes.delete(
+                askQuestionOutcomes.keys().next().value!,
+              );
+            }
+          },
+        );
       // agy offers no bypass mode; that session's server skips permissions.
       const skipPermissions = options.permissionMode === "bypassPermissions";
       if (!pinned) {
@@ -1117,6 +1051,7 @@ export class AntigravityProvider implements AgentProvider {
           passiveTranscript ??= new AntigravityTranscript(
             id,
             `${id}:${randomUUID()}`,
+            askQuestionOutcomes,
           );
           const passiveOut = passiveTranscript.accept(update);
           for (const { _isStreaming: _partial, ...converted } of passiveOut)
@@ -1206,7 +1141,11 @@ export class AntigravityProvider implements AgentProvider {
           yield { type: "result", session_id: id };
           continue;
         }
-        const transcript = new AntigravityTranscript(id, `${id}:${uuid}`);
+        const transcript = new AntigravityTranscript(
+          id,
+          `${id}:${uuid}`,
+          askQuestionOutcomes,
+        );
         const checkpoint = compaction.watchCheckpoint(text, namespace, id);
         let activePromptScope: AntigravityTurnScope | undefined;
         let activePromptCallIds = new Set<string>();
@@ -1296,10 +1235,13 @@ export class AntigravityProvider implements AgentProvider {
             const previous = transcript.close();
             if (previous) publish(previous, activeTurnModel);
             activeTurnModel = resolvedModel;
+            transcript.resetTrailingAssistantText();
           }
+          const inputTimestamp = new Date().toISOString();
           activePromptScope = subagents?.beginPrompt(
             promptText,
             promptStartPosition,
+            { inputId, timestamp: inputTimestamp },
           );
           if (activePromptScope) turnPromptScopes.push(activePromptScope);
           activePromptCallIds = new Set<string>();
@@ -1308,7 +1250,7 @@ export class AntigravityProvider implements AgentProvider {
             type: "user",
             uuid: inputId,
             session_id: id,
-            timestamp: new Date().toISOString(),
+            timestamp: inputTimestamp,
             message: { role: "user", content: promptText },
           });
           // A turn's first prompt is sent only while idle: a split candidate.
@@ -1401,37 +1343,14 @@ export class AntigravityProvider implements AgentProvider {
           }
         }
         foregroundUpdate = undefined;
-        await subagents.drainPending();
-        // Retry any completed (non-failed) invoke_subagent call whose
-        // transcript.jsonl entry had not flushed yet when tool_call_update arrived.
-        for (const call of transcript.listSubagentCalls()) {
-          if (
-            call.completed &&
-            !call.failed &&
-            !subagents.isCallResolved(call.toolUseId)
-          ) {
-            const binding = callScopes.get(call.toolUseId);
-            subagents.resolveCall(
-              transcript,
-              call.toolUseId,
-              activeTurnModel,
-              true,
-              [],
-              binding?.scope ?? activePromptScope,
-              binding?.callIds,
-            );
-          }
-        }
-        await subagents.drainPending();
-        // Verify and advance the anchor for every prompt submitted in this turn
-        // (including ordinary prompts with zero subagent calls) before cleanup.
-        for (const promptScope of turnPromptScopes) {
-          if (promptScope.verifiedUserStep === undefined) {
-            subagents.schedulePromptAnchorVerification(promptScope);
-          }
-        }
-        await subagents.drainPending();
-        subagents.releasePromptScopes(turnPromptScopes);
+        await subagents.settleTurn(
+          transcript,
+          activeTurnModel,
+          activePromptScope,
+          callScopes,
+          turnPromptScopes,
+        );
+        const endedWithAssistantText = transcript.endedWithAssistantText;
         await checkpoint?.settle(publish);
         while (updates.length) yield updates.shift()!;
         background.foregroundSettled(failure ? undefined : promptStartedAt);
@@ -1441,6 +1360,17 @@ export class AntigravityProvider implements AgentProvider {
         if (last) {
           publish(last, activeTurnModel);
           yield updates.shift()!;
+        }
+        if (!failure && !signal.aborted && controls.interrupts === interrupts) {
+          await publishUnloggedAntigravityTurnErrors(
+            namespace.storageScope,
+            id,
+            turnPromptScopes,
+            live,
+            publish,
+            { requireTerminalStep: endedWithAssistantText },
+          );
+          while (updates.length) yield updates.shift()!;
         }
         if (failure) throw failure;
         runtime.endingTurn();

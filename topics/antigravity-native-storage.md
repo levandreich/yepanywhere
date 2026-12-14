@@ -21,8 +21,10 @@ Recheck this document when qualifying a new `agy`.
 read-only census of the same host's store. Those numbers come from one macOS
 arm64 host too.
 
-Nothing here was learned by decoding protobuf. Statements about protobuf
-content are taken from T3's source and marked as such.
+Except for the narrow `step_type = 17` (`ERROR_MESSAGE`) wire layout documented
+under [What YA reads today](#what-ya-reads-today), nothing here was learned by
+decoding protobuf; other statements about protobuf content are taken from T3's
+source and marked as such.
 
 ## The layers
 
@@ -103,7 +105,7 @@ Every record has `step_index`, `type`, `source`, `status` and `created_at`.
 | --- | --- | --- | ---: | ---: |
 | `USER_INPUT` | `USER_EXPLICIT` | `content` | 9 | 14 |
 | `PLANNER_RESPONSE` | `MODEL` | `model`, token counts, and any of `content`, `thinking`, `tool_calls` | 348 | 15 |
-| `GENERIC` | `MODEL` | `content`, sometimes `error` | 778 | 132 |
+| `GENERIC` | `MODEL` | `content`, optional `error` and integer `exit_code` (`agy` 1.5.30 writes `exit_code` between `status` and `created_at`) | 778 | 132 |
 | `SYSTEM_MESSAGE` | `SYSTEM` | `content` | 133 | 101 |
 | `CHECKPOINT` | `SYSTEM` | `content`, token counts | 3 | 23 |
 | `ERROR_MESSAGE` | `SYSTEM` | `error`, sometimes `content` | 0 | 17 |
@@ -487,12 +489,13 @@ serves cold history.
 | Record | Messages, by ID |
 | --- | --- |
 | `USER_INPUT` | `<id>:step-<n>`: user text, the `<USER_REQUEST>` block's content without the newlines that wrap it. Literal tags inside the text are kept. The `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` blocks after it are dropped, as ACP replay drops them. |
-| `PLANNER_RESPONSE` | `<id>:step-<n>:thinking`, then `<id>:step-<n>:text`, each present only when non-empty, both with the record's `model`. Then call *i*'s `tool_use`, ID `<id>:step-<n>:tool-<i>`, in message `<tool id>:call`, under `agy`'s tool name and its `args` as input; `invoke_subagent` becomes `spawn_agent` with the input YA already normalizes for it. An `error` field adds an `error` message `<id>:step-<n>:error`, unless the next record that is not a `GENERIC` is an `ERROR_MESSAGE`, which reports the same failure (a 1.5.14 cancel); a window ending at the planner reads that record to decide. |
-| `GENERIC` | `<tool id>:result`: a `tool_result` for its call, with the record's `content` after its leading `Created At:` and `Completed At:` lines with `agy`'s RFC 3339 timestamps (step 4; often two pairs; other text starting with those words stays), and `is_error` for status `ERROR`. A `RUNNING` launch is a normal result. |
+| `PLANNER_RESPONSE` | `<id>:step-<n>:thinking`, then `<id>:step-<n>:text`, each present only when non-empty, both with the record's `model`. Status may be `DONE`, `ERROR`, or `CANCELED` (`agy` 1.5.28 logs `CANCELED` when a turn is terminated mid-response); any partial thinking/content is shown, and unanswered calls on a failed or canceled planner close as interrupted if another record follows. Then call *i*'s `tool_use`, ID `<id>:step-<n>:tool-<i>`, in message `<tool id>:call`, under `agy`'s tool name and its `args` as input (with canonical display normalization for `invoke_subagent` → `spawn_agent`, `ask_question` → `AskUserQuestion`, and core file/command tools). An `error` field adds an `error` message `<id>:step-<n>:error`, unless the next record that is not a `GENERIC` is an `ERROR_MESSAGE`, which reports the same failure (a 1.5.14 cancel); a window ending at the planner reads that record to decide. |
+| `GENERIC` | `<tool id>:result`: a `tool_result` for its call, with the record's `content` after its leading `Created At:` and `Completed At:` lines with `agy`'s RFC 3339 timestamps (step 4; often two pairs; other text starting with those words stays), and `is_error` for status `ERROR`. For a `DONE` result owning a normalized `ask_question` call, YA also parses `A1:` / `A2:` lines into structured `toolUseResult: { questions, answers }` (preserved across window splits). `agy` 1.5.30 writes an optional `exit_code` between `status` and `created_at` for `run_command`. YA accepts safe integers, and a `DONE` result keeps `is_error: false` for every exit code. The command's exit code remains visible in `content`. A `RUNNING` launch is a normal result. A `CANCELED` result (`agy` 1.5.26 logs one, content "Step was canceled", for a call cut off when the turn stopped, such as an `ask_question` nobody answered) adds no message: the call is interrupted, as a missing result step is. A `CANCELED` result with any other content is shown, with `is_error`. |
 | Missing result step | No message. The call's `tool_use` message carries `orphanedToolUseIds` with its ID, which clients show as an incomplete call whose result is unavailable. |
 | `SYSTEM_MESSAGE` | An inbox delivery, whose text inside `<SYSTEM_MESSAGE>` begins `[Message] ` (a task's wake, a notice): `<id>:step-<n>`, an `informational` system message labelled "System message" with that text as its detail. Any other system message, such as the reminder that accompanies most user turns, adds no message (step 4). |
 | `CHECKPOINT` | `<id>:step-<n>`: a `compact_boundary` with the record's content as `compactSummaryText`, as Codex readers mark compaction. |
 | `ERROR_MESSAGE` | `<id>:step-<n>`: an `error` message with the record's `error`. |
+| Unreadable record | A line YA cannot read as a record (any of the shapes below that make a record unknown) but whose first bytes give its `step_index`. One whose `type` reads as `GENERIC` stands in its call's result position: `<tool id>:result`, a `tool_result` with `is_error` saying the result cannot be shown and why. Any other: `<id>:step-<n>`, an `informational` system message saying the step cannot be shown, with the reason as its detail; the results after it are covered, as a planner placeholder's are, since it may have been a planner. It obeys the group rule as a readable record of its type would: an unreadable `GENERIC` no group owns, or another unreadable record inside a group's calls, still makes the log unknown. |
 
 Every message has the record's `created_at` as its timestamp and the
 conversation ID as `session_id`. IDs depend only on step indexes, which
@@ -500,16 +503,14 @@ skip steps, so a page has the same IDs however it was reached. They differ
 from today's cold IDs, which count replayed messages and use ACP's random
 tool call IDs.
 
-The log is **unknown** on:
+A record is **unreadable**, and shown in place as above, when its line
+begins `{"step_index":<n>,` and it has:
 
-- a complete line that is not valid UTF-8, is not JSON, or is empty. An
-  unterminated final line is an append in progress, not a record, even
-  when it ends inside a character;
-- a `step_index` that does not increase;
+- a complete line that is not valid UTF-8 or is not JSON;
 - a type, source, status, field or field type outside the table in
   [brain log](#brain-log): an explicit `null` is not an absent field
-  (`tool_calls: null` is unknown), and `truncated_fields` is unknown, so
-  the shortened log is never projected;
+  (`tool_calls: null` is unreadable), and `truncated_fields` is
+  unreadable, so the shortened log is never projected;
 - a wrapper outside the observed forms. A `USER_INPUT` is
   `<USER_REQUEST>\n…\n</USER_REQUEST>` followed by at most an
   `<ADDITIONAL_METADATA>` block and then a `<USER_SETTINGS_CHANGE>` block.
@@ -518,8 +519,24 @@ The log is **unknown** on:
   ending the content. All 39 user inputs and 202 system messages in this
   host's 12 logs, and those of the native case on both versions, have
   these forms. A prompt `agy` clipped is accepted only in the
-  [measured clipped form](#clipped-prompts);
-- any tool-group shape the [group rule](#reading-a-tool-group) calls unknown.
+  [measured clipped form](#clipped-prompts).
+
+Since 2026-12-08 one such record no longer hides the records around it
+(`agy` 1.5.26's `CANCELED` result, the third real shape after a second
+writer's and an outage's, made whole conversations show only the notice
+row). A window never reads the body of a `SYSTEM_MESSAGE` whose head shows
+a reminder, so an unreadable reminder with a readable head is skipped
+there, as every reminder is, while the whole-log oracle shows its row.
+
+The log is **unknown** on:
+
+- a line whose step cannot be read that way, including an empty line. An
+  unterminated final line is an append in progress, not a record, even
+  when it ends inside a character;
+- a `step_index` that does not increase;
+- any tool-group shape the [group rule](#reading-a-tool-group) calls
+  unknown, including an unreadable record that a readable one of its type
+  could not stand in for.
 
 No record content can make the projection throw: fields are read as own
 keys with their types checked first, and diagnostics coerce no value. Its
@@ -581,9 +598,16 @@ notice. Any other length, notice or opening stays unknown. The step 6 review (ro
 A window is a run of records the caller projects. Records outside it are
 observed: they update the group state and checks, and produce no messages.
 A caller that parses lines itself, for the window, for `observe` or for
-the context read backward, must treat a line with `invalidUtf8` as an
-unknown log before parsing it: `parseAntigravityLogRecord(line.text)`
-cannot tell a real U+FFFD from a replaced byte. `addLine` does this.
+the context read backward, must treat a line with `invalidUtf8` as
+unreadable before parsing it: `parseAntigravityLogRecord(line.text)`
+cannot tell a real U+FFFD from a replaced byte. `addLine` and the log
+source do this, and turn an unreadable line into its place-holding record
+with `antigravityUnreadableRecord`, from the line's first 512 bytes read
+as Latin-1, as the head is read, so a window that reads a record's head
+and one that reads its body place it alike. A head that reads over a body
+that does not is observed from the head (its group state is the same) and
+shown from the body; a `CANCELED` result's body is read even when only
+observed, since its content decides whether its call was interrupted.
 Following the [group rule for parts](#reading-a-tool-group), a window that
 does not start the file observes the records from the last non-`GENERIC`
 record before it, and a window that ends inside a group it projected
@@ -758,9 +782,10 @@ users see. A window:
 - **Record limit.** A line over 16 MiB is never parsed or held. Its first
   512 bytes must begin `{"step_index":N,"source":…,"type":…,"status":…`
   with a source and status the type allows; anything else is unknown. A
-  short `"error"` and `"created_at"` follow in the observed order; an error
-  too long for the head (a native `GENERIC:ERROR` had 458 bytes) leaves
-  both out, and the placeholder then has no error text or time. The
+  short `"error"` and a `GENERIC` record's `"exit_code"` can follow in
+  either order before `"created_at"`. An error too long for the head
+  (a native `GENERIC:ERROR` had 458 bytes) leaves the placeholder without
+  error text or a timestamp. The
   [provider contract](antigravity.md#cold-history-from-the-log) says what
   each type becomes. In a tool group whose results together exceed 16 MiB,
   results over 64 KiB are placeholders built from their validated heads
@@ -1103,11 +1128,27 @@ The two versions changed the same files at the same points:
 So a write to one conversation shows in its own database (written at a
 checkpoint, which every writer's close makes) and its WAL growing past
 empty. A 0-byte WAL and the shared memory come from any SQLite open,
-`agy`'s resume and load included, and the summaries index changes for
-every conversation's writer, so neither identifies one conversation's
-writer. Every turn's log append came with a WAL write, so for `agy` the
-database and WAL are enough evidence of a writer; another program that
-appends to the log alone is seen only by the log's own observation.
+`agy`'s resume, load, and startup summary reconciliation included, and the
+summaries index changes for every conversation's writer, so neither identifies
+one conversation's writer. Every turn's log append came with a WAL write, so
+for `agy` the database and WAL are enough evidence of a writer; another program
+that appends to the log alone is seen only by the log's own observation.
+
+**Freshness and catalog versioning.** Because 30 s idle closes advance `.db`
+mtime, idle sessions can tick non-empty `.db-wal` mtimes, and startup summary
+reconciliation creates 0-byte `.db-wal` sidecars on previously closed
+databases, `readAntigravityMetadata()` derives `updatedAtMs` from content
+timestamps — the latest of `conversation_summaries.last_modified_time`,
+`last_user_input_time`, and a physical-store-anchored `lstat` of non-empty
+`transcript_full.jsonl` — falling back to `.db` and non-empty `.db-wal` mtimes
+only when no content timestamp exists yet (e.g., never-prompted `0001-01-01`
+sentinel rows). Once `transcript_full.jsonl` exists, `sourceVersion` tracks
+that log's file version plus summary timestamps, `step_count`, title, and child
+lineage rather than `.db`/`.db-wal` mtimes, so housekeeping checkpoints and
+empty WAL opens do not trigger spurious catalog rewrites or unread flips.
+Child-relationship recency similarly ignores 0-byte `.db-wal` files and `.db`
+checkpoints, using `.db` / non-empty `.db-wal` fallback only for running
+children whose `last_modified_time` is the `0001-01-01` sentinel.
 
 **Two processes on one conversation.** Both `agy` processes accept turns,
 and each numbers steps from its own counter: the log held steps 21 to 23
@@ -1277,13 +1318,16 @@ that group was a requirement of the standalone 1.4.5 bootstrap only.
 ## What YA reads today
 
 YA opens native files read-only, resolves them against the physical store
-root, and refuses a symlink that leaves it. It decodes no protobuf.
+root, and refuses a symlink that leaves it. Normal history comes solely from
+the brain log; the only protobuf decoding YA performs is the bounded
+`step_type = 17` (`ERROR_MESSAGE`) recovery in `antigravity-db-errors.ts`.
 
 | Reader | File | Purpose |
 | --- | --- | --- |
-| [Catalog adapter and metadata](../packages/server/src/sessions/antigravity-metadata.ts) | `conversations/<id>.db` and `-wal` file facts | Discovery and source versions. The database is never opened. |
+| [Catalog adapter and metadata](../packages/server/src/sessions/antigravity-metadata.ts) | `conversations/<id>.db`, non-empty `-wal`, and `brain/<id>/.system_generated/logs/transcript_full.jsonl` file facts | Discovery, content freshness, and source versions. Neither the database nor the log's content is read. |
 | [Summaries reader](../packages/server/src/sessions/antigravity-summaries.ts) | `conversation_summaries.db` | Project binding from the workspace, title, lineage and child settlement from bounded columns, and `step_count`, whose 0 marks a conversation with no log as never prompted. A conversation with no workspace row is not listed. |
 | [Log window](../packages/server/src/sessions/antigravity-log-window.ts) | `transcript_full.jsonl` | Cold history: pages, catch-up, children's and complete reads ([step 4](#serving-cold-history--plan-195-step-4)). |
+| [Unlogged DB errors](../packages/server/src/sessions/antigravity-db-errors.ts) | `conversations/<id>.db` (and `-wal`/`-shm` when both exist) | Bounded recovery of unlogged `step_type = 17` (`ERROR_MESSAGE`, e.g. `QUOTA_EXHAUSTED`) rows across page step-index gaps, behind resumed boundaries, past the log tail when `step_count` exceeds the last logged step, and at live turn settlement when no assistant text or ACP error arrived. |
 | `readAntigravityResumePoint` (log window) | `transcript_full.jsonl` | A resume's resume point: the latest page's last record when the page reads as known; for an unknown log, its last complete line when that line's head reads ([step 5](#resuming-from-the-log--plan-195-step-5), [step 8](#the-replay-fallback--plan-195-step-8)). |
 | [Split check](../packages/server/src/sdk/providers/antigravity-live-advance.ts) | `transcript_full.jsonl` | A live owner's stat at a prompt and, when it needs a move, bounded reads at that offset and the retired span's pages that prove a split point ([step 6](#live-memory--plan-195-step-6)). |
 | [Writer evidence](../packages/server/src/sessions/antigravity-writer-evidence.ts) | `conversations/<id>.db` and `-wal` file facts from the watcher; `transcript_full.jsonl` size and time from an open page's focused watch | Whether another program wrote a conversation ([step 7](#writers--plan-195-step-7)). Never opens the database or reads the log's content. |
@@ -1355,8 +1399,22 @@ The existing readers follow these constraints, and a new reader should too:
   [upgrade checks](native-provider-testing.md#checking-an-antigravity-upgrade-candidate)
   compare the projection with what `agy` replays, and catch that change
   before a version is qualified.
-- No protobuf decoding. The [provider contract](antigravity.md#identity-and-history)
-  rules it out, and field numbers would tie YA to one runtime's schema.
+- **Narrow `ERROR_MESSAGE` recovery.** Normal history stays log-only with no
+  general database decoder. The one bounded exception is unlogged
+  `step_type = 17` (`ERROR_MESSAGE`, e.g. HTTP 429 `QUOTA_EXHAUSTED`) rows in
+  `conversations/<id>.db`. Observed on two `QUOTA_EXHAUSTED` conversations
+  (2026-12-10, `steps` rows `idx = 29` and `idx = 26`, both `step_type = 17`,
+  `status = 3`), `conversation_summaries.step_count` included the unlogged step
+  (`30` and `27`) while `transcript_full.jsonl` stopped at the preceding step
+  (`28` and `25`); `step_payload` carries `f1 = 17`, `f4 = 3`, `f5.f1`
+  (protobuf `Timestamp` seconds/nanos, also present in `metadata.f1`), and
+  `f24.f3` (`f1` short message, `f2` full `RESOURCE_EXHAUSTED (code 429): ...`,
+  `f7 = 429`, `f9` fallback short error). YA opens `<id>.db` read-only with
+  `immutable=1` unless both `-wal` and `-shm` exist so cold reads never create
+  SQLite sidecars; if another writer opens the database concurrently while
+  `immutable=1` is in use, SQLite may fail the read or miss uncheckpointed WAL
+  frames, in which case YA degrades to `[]` (logging unexpected SQLite errors
+  once) without failing the log read.
 
 ## Open questions
 

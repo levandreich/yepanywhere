@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AntigravityLogProjection,
+  antigravityUnreadableRecord,
   antigravityLogLines,
   normalizeAntigravityLogToolCall,
+  parseAntigravityLogHead,
   parseAntigravityLogRecord,
   projectAntigravityLog,
   type AntigravityLogRecord,
@@ -49,8 +51,8 @@ const result = (step: number, status = "DONE", extra = {}) => ({
   source: "MODEL",
   type: "GENERIC",
   status,
-  created_at: at,
   ...extra,
+  created_at: at,
   content: `Created At: ${at}\nCompleted At: ${at}\nRESULT_${step}`,
 });
 const system = (
@@ -121,6 +123,16 @@ async function project(
   return result;
 }
 
+/** A fixture line as the record a window passes, unreadable ones in place. */
+function recordOf(line: Record<string, unknown>): AntigravityLogRecord {
+  const text = JSON.stringify(line);
+  const record = parseAntigravityLogRecord(text);
+  if (!("unknown" in record)) return record;
+  const unreadable = antigravityUnreadableRecord(text, record.unknown);
+  if (!unreadable) throw new Error(record.unknown);
+  return unreadable;
+}
+
 /** One line per message: its ID suffix and what it shows. */
 function shown(messages: Message[]): string[] {
   return messages.map((message) => {
@@ -149,9 +161,13 @@ function expectEverySplitMatches(
   all: Message[],
 ) {
   for (let start = 1; start < records.length; start++) {
-    // Context before: from the last record that is not GENERIC.
+    // Context before: from the last record that is not GENERIC (an
+    // unreadable GENERIC is still one, as its head says).
+    const generic = (record: AntigravityLogRecord) =>
+      record.type === "GENERIC" ||
+      (record.type === "UNREADABLE" && record.generic);
     let from = start - 1;
-    while (from > 0 && records[from]!.type === "GENERIC") from--;
+    while (from > 0 && generic(records[from]!)) from--;
     const before = new AntigravityLogProjection(ID);
     for (const record of records.slice(0, start)) before.add(record);
     // Lookahead after the earlier window, while one of its groups is open.
@@ -362,6 +378,29 @@ describe("Antigravity log projection", () => {
       ],
     },
     {
+      name: "a cancel on 1.5.28: partial thinking/text/calls CANCELED, then next turn",
+      records: [
+        user(0, "C"),
+        planner(
+          1,
+          {
+            thinking: "THOUGHT",
+            content: "PARTIAL",
+            ...calls("read_file"),
+          },
+          "CANCELED",
+        ),
+        user(2, "Continue"),
+      ],
+      expected: [
+        "step-0 user C",
+        "step-1:thinking thinking THOUGHT",
+        "step-1:text assistant PARTIAL",
+        "step-1:tool-0:call call Read (interrupted)",
+        "step-2 user Continue",
+      ],
+    },
+    {
       name: "a planner error and a different error after it: both shown",
       records: [
         user(0, "C"),
@@ -482,6 +521,96 @@ describe("Antigravity log projection", () => {
     ).toEqual([expect.objectContaining({ content: text })]);
   });
 
+  it.each([0, 1, -1])(
+    "projects a DONE command with exit code %i",
+    async (exit_code) => {
+      const content = `Command exited with code ${exit_code}.`;
+      const projected = await project([
+        planner(0, calls("run_command")),
+        {
+          ...result(1, "DONE", { exit_code }),
+          content: `Created At: ${at}\n${content}`,
+        },
+      ]);
+      expect(
+        projected.status === "known" && projected.messages[1],
+      ).toMatchObject({
+        timestamp: at,
+        message: {
+          content: [{ type: "tool_result", content, is_error: false }],
+        },
+      });
+    },
+  );
+
+  it("shows invalid or misplaced exit codes as unreadable records", async () => {
+    const invalidCodes = ["1", 1.5, null, true, Number.MAX_SAFE_INTEGER + 1];
+    const projected = await project([
+      planner(0, calls(...invalidCodes.map(() => "run_command"))),
+      ...invalidCodes.map((exit_code, index) =>
+        result(index + 1, "DONE", { exit_code }),
+      ),
+      { ...user(invalidCodes.length + 1, "A"), exit_code: 0 },
+    ]);
+    expect(
+      projected.status === "known" &&
+        shown(projected.messages).slice(invalidCodes.length),
+    ).toEqual([
+      ...['"1"', "number", "null", "boolean", "number"].map(
+        (value, index) =>
+          `step-0:tool-${index}:result result error This result cannot be shown: YA cannot read its record in Antigravity's log (GENERIC at step ${index + 1} has ${value} for exit_code).`,
+      ),
+      `step-${invalidCodes.length + 1} informational Why: USER_INPUT at step ${invalidCodes.length + 1} has an unrecognized field "exit_code".`,
+    ]);
+  });
+
+  it.each([
+    [{ exit_code: 0 }, undefined],
+    [{ error: "failed", exit_code: -1 }, "failed"],
+    [{ exit_code: Number.MAX_SAFE_INTEGER, error: "failed" }, "failed"],
+  ] as const)(
+    "reads the timestamp after a command exit code (%j)",
+    (fields, error) => {
+      const head = JSON.stringify(result(1, "ERROR", fields)).split(
+        '"content":',
+        1,
+      )[0]!;
+      expect(parseAntigravityLogHead(head)).toMatchObject({
+        type: "GENERIC",
+        createdAt: at,
+        ...(error === undefined ? {} : { error }),
+      });
+      expect(antigravityUnreadableRecord(head, "invalid body")).toMatchObject({
+        type: "UNREADABLE",
+        generic: true,
+        createdAt: at,
+      });
+    },
+  );
+
+  it.each([
+    '"exit_code":9007199254740992',
+    '"exit_code":10000000000000000',
+    '"exit_code":1.5',
+    '"error":"failed","exit_code":null',
+    '"exit_code":0,"exit_code":1',
+    '"exit_code":0,"error":"failed","exit_code":1',
+  ])("rejects a malformed exit code in the head (%s)", (fields) => {
+    const line = JSON.stringify(result(1, "ERROR")).replace(
+      '"created_at":',
+      `${fields},"created_at":`,
+    );
+    expect(parseAntigravityLogHead(line)).toBeUndefined();
+  });
+
+  it("rejects an exit code in a non-GENERIC head", () => {
+    const line = JSON.stringify(user(1, "A")).replace(
+      '"created_at":',
+      '"exit_code":0,"created_at":',
+    );
+    expect(parseAntigravityLogHead(line)).toBeUndefined();
+  });
+
   it("projects an outage's cut-off call and retries the same in any window split", async () => {
     const records = OUTAGE.map(
       (record) =>
@@ -511,32 +640,45 @@ describe("Antigravity log projection", () => {
     );
   });
 
+  it("closes a CANCELED or ERROR planner's unanswered calls as interrupted even under a live owner", async () => {
+    const canceled = await project(
+      [
+        user(0, "C"),
+        planner(
+          1,
+          { content: "PARTIAL", ...calls("read_file", "run_command") },
+          "CANCELED",
+        ),
+      ],
+      { ownerLive: true },
+    );
+    expect(canceled.status === "known" && shown(canceled.messages)).toEqual([
+      "step-0 user C",
+      "step-1:text assistant PARTIAL",
+      "step-1:tool-0:call call Read (interrupted)",
+      "step-1:tool-1:call call run_command (interrupted)",
+    ]);
+
+    const errored = await project(
+      [
+        user(0, "E"),
+        planner(1, { error: "stream failed", ...calls("read_file") }, "ERROR"),
+      ],
+      { ownerLive: true },
+    );
+    expect(errored.status === "known" && shown(errored.messages)).toEqual([
+      "step-0 user E",
+      "step-1:tool-0:call call Read (interrupted)",
+      "step-1:error error stream failed",
+    ]);
+  });
+
   it.each([
     { name: "a bad line", records: [user(0, "A"), "{not json", user(2, "B")] },
     { name: "an empty line", records: [user(0, "A"), "", user(2, "B")] },
     {
-      name: "a shortened field",
-      records: [{ ...user(0, "A"), truncated_fields: ["content"] }],
-    },
-    {
       name: "a step that does not increase",
       records: [user(3, "A"), user(3, "B")],
-    },
-    {
-      name: "an unrecognized type",
-      records: [system(0, "BROWSER_STEP", { content: "x" })],
-    },
-    {
-      name: "an unrecognized field",
-      records: [{ ...user(0, "A"), images: [] }],
-    },
-    {
-      name: "an unexpected status",
-      records: [{ ...user(0, "A"), status: "RUNNING" }],
-    },
-    {
-      name: "user input without a request",
-      records: [{ ...user(0, "A"), content: "A" }],
     },
     { name: "a result no group owns", records: [user(0, "A"), result(1)] },
     {
@@ -552,52 +694,169 @@ describe("Antigravity log projection", () => {
       ],
     },
     {
-      name: "a call without args",
-      records: [planner(0, { tool_calls: [{ name: "read_file" }] })],
-    },
-    { name: "tool_calls null", records: [planner(0, { tool_calls: null })] },
-    {
-      name: "an inherited type name",
-      records: [{ step_index: 0, type: "constructor", created_at: at }],
-    },
-    {
-      name: "a type that is an object",
-      records: [{ ...user(0, "A"), type: { toString: null } }],
-    },
-    {
-      name: "a source that is an object",
-      records: [{ ...user(0, "A"), source: { toString: null } }],
-    },
-    {
-      name: "invalid UTF-8 in a complete line",
+      name: "an unreadable record inside a group's steps",
       records: [
-        (() => {
-          const json = JSON.stringify(planner(0, { content: "A_B" }));
-          const at = json.indexOf("A_B") + 1;
-          return Buffer.concat([
-            Buffer.from(json.slice(0, at)),
-            Buffer.from([0xff]),
-            Buffer.from(json.slice(at + 1)),
-          ]);
-        })(),
+        planner(0, calls("read_file", "read_file")),
+        result(1),
+        { ...user(2, "A"), images: [] },
       ],
     },
     {
-      name: "a system message outside its wrapper",
-      records: [
-        system(0, "SYSTEM_MESSAGE", {
-          content: "<SYSTEM_MESSAGE>\nx\n</SYSTEM_MESSAGE>",
-        }),
-      ],
-    },
-    {
-      name: "text after a user request's known blocks",
-      records: [
-        { ...user(0, "A"), content: `${user(0, "A").content}\nTRAILING` },
-      ],
+      name: "an unreadable result no group owns",
+      records: [user(0, "A"), result(1, "PAUSED")],
     },
   ])("makes the log unknown on $name", async ({ records }) => {
     expect((await project(records)).status).toBe("unknown");
+  });
+
+  it.each([
+    {
+      name: "a shortened field",
+      record: { ...user(0, "A"), truncated_fields: ["content"] },
+      reason:
+        'USER_INPUT at step 0 has an unrecognized field "truncated_fields"',
+    },
+    {
+      name: "an unrecognized type",
+      record: system(0, "BROWSER_STEP", { content: "x" }),
+      reason: 'record type "BROWSER_STEP" at step 0',
+    },
+    {
+      name: "an unrecognized field",
+      record: { ...user(0, "A"), images: [] },
+      reason: 'USER_INPUT at step 0 has an unrecognized field "images"',
+    },
+    {
+      name: "an unexpected status",
+      record: { ...user(0, "A"), status: "RUNNING" },
+      reason:
+        'USER_INPUT at step 0 has source "USER_EXPLICIT" and status "RUNNING"',
+    },
+    {
+      name: "user input without a request",
+      record: { ...user(0, "A"), content: "A" },
+      reason: "USER_INPUT at step 0 is not a USER_REQUEST in the observed form",
+    },
+    {
+      name: "a call without args",
+      record: planner(0, { tool_calls: [{ name: "read_file" }] }),
+      reason: "PLANNER_RESPONSE at step 0 has unexpected tool_calls",
+    },
+    {
+      name: "tool_calls null",
+      record: planner(0, { tool_calls: null }),
+      reason: "PLANNER_RESPONSE at step 0 has null for tool_calls",
+    },
+    {
+      name: "an inherited type name",
+      record: { step_index: 0, type: "constructor", created_at: at },
+      reason: 'record type "constructor" at step 0',
+    },
+    {
+      name: "a type that is an object",
+      record: { ...user(0, "A"), type: { toString: null } },
+      reason: "record type object at step 0",
+    },
+    {
+      name: "a source that is an object",
+      record: { ...user(0, "A"), source: { toString: null } },
+      reason: 'USER_INPUT at step 0 has source object and status "DONE"',
+    },
+    {
+      name: "invalid UTF-8 in a complete line",
+      record: (() => {
+        const json = JSON.stringify(planner(0, { content: "A_B" }));
+        const at = json.indexOf("A_B") + 1;
+        return Buffer.concat([
+          Buffer.from(json.slice(0, at)),
+          Buffer.from([0xff]),
+          Buffer.from(json.slice(at + 1)),
+        ]);
+      })(),
+      reason: "a line is not valid UTF-8",
+    },
+    {
+      name: "a system message outside its wrapper",
+      record: system(0, "SYSTEM_MESSAGE", {
+        content: "<SYSTEM_MESSAGE>\nx\n</SYSTEM_MESSAGE>",
+      }),
+      reason:
+        "SYSTEM_MESSAGE at step 0 is not a SYSTEM_MESSAGE in the observed form",
+    },
+    {
+      name: "text after a user request's known blocks",
+      record: { ...user(0, "A"), content: `${user(0, "A").content}\nTRAILING` },
+      reason: "USER_INPUT at step 0 is not a USER_REQUEST in the observed form",
+    },
+  ])(
+    "shows $name as one row in its place, with the records after it",
+    async ({ record, reason }) => {
+      const projected = await project([record, user(1, "AFTER")]);
+      expect(projected.status === "known" && shown(projected.messages)).toEqual(
+        [`step-0 informational Why: ${reason}.`, "step-1 user AFTER"],
+      );
+    },
+  );
+
+  it("interrupts a call agy canceled when the turn stopped, in any window split", async () => {
+    // Real 1.5.26 shape: an `ask_question` nobody answered before the stop.
+    const records = [
+      user(0, "A"),
+      planner(1, { content: "TEXT", ...calls("ask_question") }),
+      {
+        ...result(2, "CANCELED"),
+        content: `Created At: ${at}\nCompleted At: ${at}\nStep was canceled`,
+      },
+      user(3, "B"),
+    ];
+    const whole = await project(records);
+    expect(whole.status === "known" && shown(whole.messages)).toEqual([
+      "step-0 user A",
+      "step-1:text assistant TEXT",
+      "step-1:tool-0:call call ask_question (interrupted)",
+      "step-3 user B",
+    ]);
+    // Content beyond the cancel notice is shown, as an error result.
+    const partial = await project([
+      records[1]!,
+      { ...records[2]!, content: `Created At: ${at}\nPARTIAL` },
+    ]);
+    expect(partial.status === "known" && shown(partial.messages)).toEqual([
+      "step-1:text assistant TEXT",
+      "step-1:tool-0:call call ask_question",
+      "step-1:tool-0:result result error PARTIAL",
+    ]);
+    expectEverySplitMatches(
+      records.map(recordOf),
+      whole.status === "known" ? whole.messages : [],
+    );
+  });
+
+  it("shows an unreadable result as its call's result and an unreadable planner as a row covering its results, in any window split", async () => {
+    const records = [
+      user(0, "A"),
+      planner(1, calls("read_file", "read_file")),
+      result(2, "PAUSED"),
+      result(3),
+      // A planner YA cannot read: its calls, and so its results, are unknown.
+      planner(4, { ...calls("read_file"), images: [] }),
+      result(5),
+      planner(6, { content: "LAST" }),
+    ];
+    const whole = await project(records);
+    expect(whole.status === "known" && shown(whole.messages)).toEqual([
+      "step-0 user A",
+      "step-1:tool-0:call call Read",
+      "step-1:tool-1:call call Read",
+      'step-1:tool-0:result result error This result cannot be shown: YA cannot read its record in Antigravity\'s log (GENERIC at step 2 has source "MODEL" and status "PAUSED").',
+      "step-1:tool-1:result result RESULT_3",
+      'step-4 informational Why: PLANNER_RESPONSE at step 4 has an unrecognized field "images".',
+      "step-6:text assistant LAST",
+    ]);
+    expectEverySplitMatches(
+      records.map(recordOf),
+      whole.status === "known" ? whole.messages : [],
+    );
   });
 
   it("gives every window the messages a whole projection gives its records", async () => {
@@ -705,5 +964,99 @@ describe("Antigravity log projection", () => {
         prompt: "Inspect module",
       },
     });
+  });
+
+  it("normalizes ask_question calls and A1/A2 results identically across any window split", async () => {
+    const questionsJson = JSON.stringify([
+      {
+        question: "Layout?",
+        is_multi_select: false,
+        options: ["Dedicated Labs tab", "Settings toggle"],
+      },
+      {
+        question: "Keep duplicated?",
+        is_multi_select: true,
+        options: ["Mirror", "Camera framing"],
+      },
+    ]);
+    const records = [
+      user(0, "Help me organize tabs"),
+      planner(1, {
+        content: "Let's confirm:",
+        tool_calls: [
+          { name: "ask_question", args: { questions: questionsJson } },
+        ],
+      }),
+      {
+        ...result(2, "DONE"),
+        content: `Created At: ${at}\nCompleted At: ${at}\nA1: Dedicated Labs tab\nA2: Mirror, Custom note`,
+      },
+      planner(3, { content: "Done" }),
+    ];
+    const whole = await project(records);
+    expect(whole.status).toBe("known");
+    if (whole.status !== "known") return;
+    const callMessage = whole.messages.find(
+      (m) => m.uuid === `${ID}:step-1:tool-0:call`,
+    );
+    expect(callMessage?.message?.content).toEqual([
+      {
+        type: "tool_use",
+        id: `${ID}:step-1:tool-0`,
+        name: "AskUserQuestion",
+        input: {
+          questions: [
+            {
+              question: "Layout?",
+              header: "Q1",
+              options: [
+                { label: "Dedicated Labs tab", description: "" },
+                { label: "Settings toggle", description: "" },
+              ],
+              multiSelect: false,
+            },
+            {
+              question: "Keep duplicated?",
+              header: "Q2",
+              options: [
+                { label: "Mirror", description: "" },
+                { label: "Camera framing", description: "" },
+              ],
+              multiSelect: true,
+            },
+          ],
+        },
+      },
+    ]);
+    const resultMessage = whole.messages.find(
+      (m) => m.uuid === `${ID}:step-1:tool-0:result`,
+    );
+    expect(resultMessage?.toolUseResult).toEqual({
+      questions: [
+        {
+          question: "Layout?",
+          header: "Q1",
+          options: [
+            { label: "Dedicated Labs tab", description: "" },
+            { label: "Settings toggle", description: "" },
+          ],
+          multiSelect: false,
+        },
+        {
+          question: "Keep duplicated?",
+          header: "Q2",
+          options: [
+            { label: "Mirror", description: "" },
+            { label: "Camera framing", description: "" },
+          ],
+          multiSelect: true,
+        },
+      ],
+      answers: {
+        "Layout?": "Dedicated Labs tab",
+        "Keep duplicated?": ["Mirror", "Custom note"],
+      },
+    });
+    expectEverySplitMatches(records.map(recordOf), whole.messages);
   });
 });

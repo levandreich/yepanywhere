@@ -1,3 +1,4 @@
+import { antigravityStepMessageId } from "../../sessions/antigravity-log-projection.js";
 import {
   type AntigravityTranscriptPosition,
   type AntigravityTurnScope,
@@ -195,6 +196,7 @@ export class AntigravitySubagentTracker {
   beginPrompt(
     promptText: string,
     startPosition?: AntigravityTranscriptPosition,
+    inputMeta?: { inputId: string; timestamp?: string },
   ): AntigravityTurnScope | undefined {
     // If a pre-submission position already sees a different inode or smaller
     // file than the baseline anchor, invalidate stale scopes immediately.
@@ -221,6 +223,14 @@ export class AntigravitySubagentTracker {
             ...(anchorSize !== undefined ? { anchorSize } : {}),
             promptOffset: this.submittedPromptsSinceBaseline,
             promptText,
+            ...(inputMeta
+              ? {
+                  inputId: inputMeta.inputId,
+                  ...(inputMeta.timestamp
+                    ? { inputTimestamp: inputMeta.timestamp }
+                    : {}),
+                }
+              : {}),
             ...(startPosition !== undefined
               ? {
                   startByte: startPosition.byte,
@@ -243,6 +253,49 @@ export class AntigravitySubagentTracker {
     for (const scope of scopes) {
       this.trackedPromptScopes.delete(scope);
     }
+  }
+
+  /**
+   * Drain pending subagent lookups, retry completed calls whose log entry
+   * flushed late, verify any remaining prompt anchors, and release scopes.
+   */
+  async settleTurn(
+    transcript: AntigravityTranscript,
+    activeTurnModel: string | undefined,
+    activePromptScope: AntigravityTurnScope | undefined,
+    callScopes: ReadonlyMap<
+      string,
+      { scope: AntigravityTurnScope | undefined; callIds: Set<string> }
+    >,
+    turnPromptScopes: readonly AntigravityTurnScope[],
+  ): Promise<void> {
+    await this.drainPending();
+    for (const call of transcript.listSubagentCalls()) {
+      if (
+        call.completed &&
+        !call.failed &&
+        !this.isCallResolved(call.toolUseId)
+      ) {
+        const binding = callScopes.get(call.toolUseId);
+        this.resolveCall(
+          transcript,
+          call.toolUseId,
+          activeTurnModel,
+          true,
+          [],
+          binding?.scope ?? activePromptScope,
+          binding?.callIds,
+        );
+      }
+    }
+    await this.drainPending();
+    for (const scope of turnPromptScopes) {
+      if (scope.verifiedUserStep === undefined) {
+        this.schedulePromptAnchorVerification(scope);
+      }
+    }
+    await this.drainPending();
+    this.releasePromptScopes(turnPromptScopes);
   }
 
   isCallResolved(toolCallId: string): boolean {
@@ -353,7 +406,23 @@ export class AntigravitySubagentTracker {
     verifiedSize?: number,
   ): void {
     if (scope.promptOffset < 0 || !this.trackedPromptScopes.has(scope)) return;
+    const wasVerified = scope.verifiedUserStep !== undefined;
     scope.verifiedUserStep = verifiedStep;
+    if (!wasVerified && scope.inputId) {
+      const durableMessageId = antigravityStepMessageId(
+        this.opts.sessionId,
+        verifiedStep,
+      );
+      this.opts.publish({
+        type: "user",
+        uuid: scope.inputId,
+        session_id: this.opts.sessionId,
+        ...(scope.inputTimestamp ? { timestamp: scope.inputTimestamp } : {}),
+        inputMessageIds: [durableMessageId],
+        durableMessageId,
+        message: { role: "user", content: scope.promptText },
+      });
+    }
     if (verifiedDev !== undefined && verifiedIno !== undefined) {
       scope.anchorDev = verifiedDev;
       scope.anchorIno = verifiedIno;

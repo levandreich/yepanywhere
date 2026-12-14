@@ -10,7 +10,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -30,6 +29,7 @@ import {
 import { useOptionalToastContext } from "../contexts/ToastContext";
 import { useI18n } from "../i18n";
 import { activityBus } from "../lib/activityBus";
+import { writeClipboardText } from "../lib/clipboard";
 import {
   sessionReadShortcut,
   setSessionUnread,
@@ -39,11 +39,6 @@ import {
   formatSessionHoverAge,
   formatSessionRelativeTime,
 } from "../lib/sessionAge";
-import {
-  providerChildActivityLevels,
-  providerChildSessionHref,
-  providerChildTitle,
-} from "../lib/providerChildSessions";
 import {
   buildBtwAsideParentHref,
   getBtwAsideSessionDisplayTitle,
@@ -56,7 +51,6 @@ import type {
   ProviderChildSessionSummary,
   SessionStatus,
 } from "../types";
-import { ProviderChildNavTarget } from "./ProviderChildNavTarget";
 import { SidebarSessionChildren } from "./SidebarSessionChildren";
 import type { SidebarCodexWorker } from "../hooks/useSidebarCodexWorkers";
 import { ContextUsageIndicator } from "./ContextUsageIndicator";
@@ -68,19 +62,25 @@ import { LegacySessionShareModal } from "./SessionShareModal";
 import { SessionStatusBadge } from "./StatusBadge";
 import { ClearloopRemainingBadge } from "./ClearloopRemainingBadge";
 import {
+  SessionProviderChildrenCards,
+  SessionProviderChildrenDisclosure,
+  SessionProviderChildrenOutline,
+} from "./SessionProviderChildrenList";
+import {
   SessionProviderPhaseMark,
   SessionProviderPhasePill,
 } from "./SessionProviderPhase";
+import { SessionCardActions } from "./SessionCardActions";
 import { SessionCardLeadingLayout } from "./SessionCardLeadingLayout";
 import type { SessionListItemSource } from "./sessionListItemSource";
 import { ThinkingIndicator } from "./ThinkingIndicator";
 import styles from "./SessionListItem.module.css";
 import { Badge, type BadgeTone } from "./ui/Badge";
-import { ButtonBase } from "./ui/Button";
 import { Checkbox } from "./ui/Checkbox";
 import { TextInput } from "./ui/Field";
 import { SessionAppBadge } from "./SessionAppBadge";
 import { useSessionNewTabOpener } from "../hooks/useSessionNewTabOpener";
+import { useSessionRowIdentity } from "../hooks/useSessionRowIdentity";
 import { relayRouteHostHref } from "../lib/relayRouteHost";
 
 export interface SessionNavigationIntent {
@@ -93,6 +93,8 @@ export interface SessionNavigationIntent {
 export interface SessionListItemProps {
   // Core (required)
   sessionId: string;
+  nativeSessionId?: string;
+  nativeSessionFamily?: string;
   projectId: string;
   title: string | null;
   titleContent?: ReactNode;
@@ -111,6 +113,15 @@ export interface SessionListItemProps {
    * source-isolated row ignores them rather than writing to the current host.
    */
   onSetUnread?: (unread: boolean) => Promise<void>;
+  /**
+   * Writes star/archive/rename metadata for a source-isolated row. Without it
+   * a source-isolated row hides those writes instead of mutating the current host.
+   */
+  onUpdateMetadata?: (updates: {
+    title?: string;
+    archived?: boolean;
+    starred?: boolean;
+  }) => Promise<void>;
   /** Surface-owned `data-*` hooks on the row element. */
   rowAttributes?: Readonly<Record<`data-${string}`, string | undefined>>;
 
@@ -172,11 +183,13 @@ export interface SessionListItemProps {
   onToggleArchive?: () => void;
   onToggleRead?: () => void;
   onRename?: () => void;
-  // Selection (for All Sessions page)
+  // Selection (for All Sessions and Inbox pages)
   isCurrent?: boolean;
   isSelected?: boolean;
   isSelectionMode?: boolean;
-  onSelect?: (sessionId: string, selected: boolean) => void;
+  onSelect?: (sessionId: string, selected: boolean, shiftKey?: boolean) => void;
+  /** Enter selection mode with this session selected (Inbox cards). */
+  onStartSelect?: (sessionId: string) => void;
   onNavigate?: () => void;
   onSessionNavigate?: (intent: SessionNavigationIntent) => void;
 
@@ -202,23 +215,6 @@ export interface SessionListItemProps {
   publicShareManagementAvailable?: boolean;
   /** @deprecated Use publicShareCreationReady. */
   publicShareControlsVisible?: boolean;
-}
-
-async function copyTextToClipboard(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-  document.execCommand("copy");
-  textarea.remove();
 }
 
 /**
@@ -255,6 +251,8 @@ function CurrentSourceSessionListItem(props: SessionListItemProps) {
 function SessionListItemRow({
   // Core
   sessionId,
+  nativeSessionId,
+  nativeSessionFamily,
   projectId,
   title,
   titleContent,
@@ -264,6 +262,7 @@ function SessionListItemRow({
   hostInLinks = false,
   source,
   onSetUnread,
+  onUpdateMetadata,
   rowAttributes,
   nonHumanUserTurn,
   // Optional display data
@@ -314,6 +313,7 @@ function SessionListItemRow({
   isSelected = false,
   isSelectionMode = false,
   onSelect,
+  onStartSelect,
   onNavigate,
   onSessionNavigate,
   // Sidebar
@@ -414,19 +414,26 @@ function SessionListItemRow({
   }, []);
 
   const hasUnread = hasUnreadProp;
+  const canWriteMetadata = !!onUpdateMetadata || !source;
+  const shiftClickRef = useRef(false);
 
   // Handlers for menu actions
   const handleToggleStar = async () => {
+    if (!canWriteMetadata) return;
     const newStarred = !isStarred;
     setLocalIsStarred(newStarred);
     try {
-      await api.updateSessionMetadata(sessionId, { starred: newStarred });
-      activityBus.emitLocal("session-metadata-changed", {
-        type: "session-metadata-changed",
-        sessionId,
-        starred: newStarred,
-        timestamp: new Date().toISOString(),
-      });
+      if (onUpdateMetadata) {
+        await onUpdateMetadata({ starred: newStarred });
+      } else {
+        await api.updateSessionMetadata(sessionId, { starred: newStarred });
+        activityBus.emitLocal("session-metadata-changed", {
+          type: "session-metadata-changed",
+          sessionId,
+          starred: newStarred,
+          timestamp: new Date().toISOString(),
+        });
+      }
       onToggleStar?.();
     } catch (err) {
       console.error("Failed to update star status:", err);
@@ -451,16 +458,21 @@ function SessionListItemRow({
   };
 
   const handleToggleArchive = async () => {
+    if (!canWriteMetadata) return;
     const newArchived = !isArchived;
     setLocalIsArchived(newArchived);
     try {
-      await api.updateSessionMetadata(sessionId, { archived: newArchived });
-      activityBus.emitLocal("session-metadata-changed", {
-        type: "session-metadata-changed",
-        sessionId,
-        archived: newArchived,
-        timestamp: new Date().toISOString(),
-      });
+      if (onUpdateMetadata) {
+        await onUpdateMetadata({ archived: newArchived });
+      } else {
+        await api.updateSessionMetadata(sessionId, { archived: newArchived });
+        activityBus.emitLocal("session-metadata-changed", {
+          type: "session-metadata-changed",
+          sessionId,
+          archived: newArchived,
+          timestamp: new Date().toISOString(),
+        });
+      }
       onToggleArchive?.();
     } catch (err) {
       console.error("Failed to update archive status:", err);
@@ -492,7 +504,7 @@ function SessionListItemRow({
 
   const handleCopyPrompt = useCallback(() => {
     if (!copyPromptText) return;
-    void copyTextToClipboard(copyPromptText).catch((err) => {
+    void writeClipboardText(copyPromptText).catch((err) => {
       console.error("Failed to copy initial prompt:", err);
     });
   }, [copyPromptText]);
@@ -513,16 +525,20 @@ function SessionListItemRow({
     isSavingRef.current = true;
     setIsSaving(true);
     try {
-      await api.updateSessionMetadata(sessionId, {
-        title: trimmedTitle,
-      });
+      if (onUpdateMetadata) {
+        await onUpdateMetadata({ title: trimmedTitle });
+      } else {
+        await api.updateSessionMetadata(sessionId, {
+          title: trimmedTitle,
+        });
+        activityBus.emitLocal("session-metadata-changed", {
+          type: "session-metadata-changed",
+          sessionId,
+          title: trimmedTitle,
+          timestamp: new Date().toISOString(),
+        });
+      }
       setLocalTitle(trimmedTitle);
-      activityBus.emitLocal("session-metadata-changed", {
-        type: "session-metadata-changed",
-        sessionId,
-        title: trimmedTitle,
-        timestamp: new Date().toISOString(),
-      });
       setIsEditing(false);
       onRename?.();
     } catch (err) {
@@ -557,7 +573,9 @@ function SessionListItemRow({
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
     e.stopPropagation();
-    onSelect?.(sessionId, checked);
+    const shiftKey = shiftClickRef.current;
+    shiftClickRef.current = false;
+    onSelect?.(sessionId, checked, shiftKey);
   };
 
   // Activity indicator for compact mode
@@ -619,7 +637,7 @@ function SessionListItemRow({
   // Themed mode may enrich every provider-backed list row with a rich preview.
   // Native mode stays browser-owned and falls back to the title only when the
   // rendered row actually clips it.
-  const showHoverCard = !!provider && tooltipMode === "themed";
+  const showHoverCard = !source && !!provider && tooltipMode === "themed";
 
   // The full first user turn (body) and the most recent agent turn (reply)
   // shown in the replacement tooltip.
@@ -733,7 +751,16 @@ function SessionListItemRow({
     .filter(Boolean)
     .join(" ");
 
-  const plainSessionHref = `${basePath}/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}`;
+  const { plainSessionHref, rememberNativeViewer, handleSessionContextMenu } =
+    useSessionRowIdentity({
+      basePath,
+      projectId,
+      sessionId,
+      nativeSessionId,
+      nativeSessionFamily,
+      showToast,
+      t,
+    });
   const nonHumanTurnHref = nonHumanUserTurn
     ? `${plainSessionHref}?nonHumanTurn=${encodeURIComponent(nonHumanUserTurn.messageId)}`
     : plainSessionHref;
@@ -764,15 +791,15 @@ function SessionListItemRow({
       : "providerChildrenExpand",
     { title: visibleTitle },
   );
-  // Children arrive newest-transcript-activity first; the rail marks which of
-  // them actually ran last so the order is readable without a timestamp column.
-  const providerChildActivity = useMemo(
-    () => providerChildActivityLevels(providerChildren),
-    [providerChildren],
-  );
 
   const handleBtwBadgeClick = useCallback(
     (e: React.MouseEvent<HTMLSpanElement>) => {
+      if (isSelectionMode && onSelect) {
+        e.preventDefault();
+        e.stopPropagation();
+        onSelect(sessionId, !isSelected, e.shiftKey);
+        return;
+      }
       if (!parentHref) return;
       e.preventDefault();
       e.stopPropagation();
@@ -783,25 +810,51 @@ function SessionListItemRow({
       navigate(parentHref, { state: linkState });
       onNavigate?.();
     },
-    [linkState, navigate, onNavigate, openInNewTab, parentHref],
+    [
+      isSelected,
+      isSelectionMode,
+      linkState,
+      navigate,
+      onNavigate,
+      onSelect,
+      openInNewTab,
+      parentHref,
+      sessionId,
+    ],
   );
 
   const handleBtwBadgeKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLSpanElement>) => {
-      if (!parentHref || (e.key !== "Enter" && e.key !== " ")) return;
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (isSelectionMode && onSelect) {
+        e.preventDefault();
+        e.stopPropagation();
+        onSelect(sessionId, !isSelected, e.shiftKey);
+        return;
+      }
+      if (!parentHref) return;
       e.preventDefault();
       e.stopPropagation();
       navigate(parentHref, { state: linkState });
       onNavigate?.();
     },
-    [linkState, navigate, onNavigate, parentHref],
+    [
+      isSelected,
+      isSelectionMode,
+      linkState,
+      navigate,
+      onNavigate,
+      onSelect,
+      parentHref,
+      sessionId,
+    ],
   );
 
   const handleSessionClick = useCallback(
     (e: React.MouseEvent<HTMLAnchorElement>) => {
-      if (isSelectionMode) {
+      if (isSelectionMode && onSelect) {
         e.preventDefault();
-        onNavigate?.();
+        onSelect(sessionId, !isSelected, e.shiftKey);
         return;
       }
 
@@ -816,6 +869,7 @@ function SessionListItemRow({
         return;
       }
 
+      rememberNativeViewer();
       onSessionNavigate?.({
         event: e,
         href: sessionHref,
@@ -825,11 +879,14 @@ function SessionListItemRow({
       onNavigate?.();
     },
     [
+      isSelected,
       isSelectionMode,
       onNavigate,
+      onSelect,
       onSessionNavigate,
       openInNewTab,
       projectId,
+      rememberNativeViewer,
       sessionHref,
       sessionId,
     ],
@@ -837,27 +894,32 @@ function SessionListItemRow({
 
   const handleSessionMouseDown = useCallback(
     (e: React.MouseEvent<HTMLAnchorElement>) => {
-      if (e.button === 1) {
-        e.preventDefault();
-      }
+      if (e.button === 1) e.preventDefault();
     },
     [],
   );
 
-  const handleSessionContextMenu = useCallback(
-    (event: React.MouseEvent<HTMLAnchorElement>) => {
-      if (showHoverCard) event.preventDefault();
-    },
-    [showHoverCard],
-  );
-
-  // A touch long press on the row opens its ... menu. Mouse presses keep the
-  // ordinary click and right-click behaviour.
+  // Touch long press: on Inbox cards with multi-select, enters selection mode
+  // with this card selected (since the ⋯ menu is visibly tappable). Elsewhere
+  // (compact sidebar rows), opens the row's ⋯ menu. Mouse presses keep normal
+  // click and native right-click behaviour.
   const menuControlRef = useRef<SessionMenuHandle>(null);
   const lastPointerTypeRef = useRef("");
-  const menuLongPress = useLongPress(() => menuControlRef.current?.open());
-  const menuAvailable = !!provider && showMenu;
-  const rowPressHandlers = menuAvailable
+  const menuAvailable =
+    showMenu &&
+    (mode === "card"
+      ? !!provider || !!writeUnread || canWriteMetadata || !!onStartSelect
+      : !!provider);
+  const longPressSelects = mode === "card" && !!onStartSelect;
+  const menuLongPress = useLongPress(() => {
+    if (longPressSelects) {
+      onStartSelect?.(sessionId);
+    } else {
+      menuControlRef.current?.open();
+    }
+  });
+  const longPressActive = longPressSelects || menuAvailable;
+  const rowPressHandlers = longPressActive
     ? {
         onPointerDown: (event: React.PointerEvent<HTMLAnchorElement>) => {
           lastPointerTypeRef.current = event.pointerType;
@@ -895,6 +957,90 @@ function SessionListItemRow({
   const handleOpenNewTab = () => {
     openInNewTab(sessionHref);
   };
+
+  const handleMailFlagClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    event.stopPropagation();
+    if (isSelectionMode && onSelect) {
+      event.preventDefault();
+      onSelect(sessionId, !isSelected, event.shiftKey);
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.shiftKey) {
+      event.preventDefault();
+      openInNewTab(nonHumanTurnHref);
+      return;
+    }
+    onNavigate?.();
+  };
+  const cardMailFlag =
+    mode === "card" && nonHumanUserTurn
+      ? {
+          to: linkTo(nonHumanTurnHref),
+          state: linkState,
+          onClick: handleMailFlagClick,
+          onAuxClick: auxClickOpens(nonHumanTurnHref),
+        }
+      : null;
+  const hasHoverSelectSlot =
+    mode === "card" && !!onStartSelect && !isSelectionMode;
+  const cardTitleActionPad =
+    mode === "card"
+      ? cardMailFlag && menuAvailable
+        ? hasHoverSelectSlot
+          ? styles.cardTitleWithHoverTwoActions
+          : styles.cardTitleWithTwoActions
+        : cardMailFlag || menuAvailable
+          ? hasHoverSelectSlot
+            ? styles.cardTitleWithHoverAction
+            : styles.cardTitleWithAction
+          : ""
+      : "";
+  const sessionMenuNode = menuAvailable ? (
+    <SessionMenu
+      controlRef={menuControlRef}
+      sessionId={sessionId}
+      nativeSessionId={nativeSessionId}
+      nativeSessionFamily={nativeSessionFamily}
+      projectId={projectId}
+      isStarred={isStarred ?? false}
+      isArchived={isArchived ?? false}
+      hasUnread={hasUnread ?? false}
+      provider={provider}
+      onSelectSession={
+        onStartSelect && !isSelectionMode
+          ? () => onStartSelect(sessionId)
+          : undefined
+      }
+      onToggleStar={canWriteMetadata ? handleToggleStar : undefined}
+      sidebarCategory={sidebarCategory}
+      sidebarCategoryNames={sidebarCategoryNames}
+      onSetSidebarCategory={
+        sidebarCategoryNames && !source ? handleSetSidebarCategory : undefined
+      }
+      onToggleArchive={canWriteMetadata ? handleToggleArchive : undefined}
+      onToggleRead={writeUnread ? handleToggleRead : undefined}
+      onRename={
+        canWriteMetadata
+          ? () => {
+              setRenameValue(displayTitle);
+              setIsEditing(true);
+            }
+          : undefined
+      }
+      onCopyPrompt={copyPromptText ? handleCopyPrompt : undefined}
+      onOpenNewTab={handleOpenNewTab}
+      onShare={
+        publicShareMenuVisible && !source
+          ? () => setShowShareModal(true)
+          : undefined
+      }
+      useEllipsisIcon
+      overlayTrigger={mode === "compact"}
+      triggerSubdued={mode === "card"}
+      onOpenChange={handleMenuOpenChange}
+      className={mode === "compact" ? styles.sessionListItemMenu : undefined}
+    />
+  ) : null;
 
   // Star icon SVG
   const StarIcon = ({
@@ -962,33 +1108,23 @@ function SessionListItemRow({
         <Checkbox
           checked={isSelected}
           onCheckedChange={handleCheckboxChange}
-          onClick={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            shiftClickRef.current = e.shiftKey;
+          }}
           aria-label={`Select ${displayTitle}`}
         />
       )}
 
       {mode === "compact" && hasChildren && (
-        <ButtonBase
-          className={styles.providerChildrenDisclosure}
-          aria-label={providerChildrenDisclosureLabel}
-          title={providerChildrenTooltip}
-          aria-expanded={providerChildrenExpanded}
-          aria-controls={providerChildrenOutlineId}
-          onPointerEnter={(event) => {
-            event.stopPropagation();
-            clearPreview();
-          }}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            clearPreview();
-            setProviderChildrenExpanded((expanded) => !expanded);
-          }}
-        >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <path d="m4 2 4 4-4 4" />
-          </svg>
-        </ButtonBase>
+        <SessionProviderChildrenDisclosure
+          label={providerChildrenDisclosureLabel}
+          tooltip={providerChildrenTooltip}
+          expanded={providerChildrenExpanded}
+          controlsId={providerChildrenOutlineId}
+          onClearPreview={clearPreview}
+          onToggle={() => setProviderChildrenExpanded((expanded) => !expanded)}
+        />
       )}
 
       <div className={styles.body}>
@@ -1023,7 +1159,7 @@ function SessionListItemRow({
             {mode === "card" ? (
               <SessionCardLeadingLayout leading={cardLeading}>
                 <strong
-                  className={styles.sessionListItemTitle}
+                  className={`${styles.sessionListItemTitle} ${cardTitleActionPad}`}
                   data-session-list-item__title
                   {...titleTooltipAttributes}
                 >
@@ -1147,55 +1283,18 @@ function SessionListItemRow({
                     )}
                   </span>
                 )}
-                {providerChildren.length > 0 && (
-                  <span
-                    className={styles.sessionListItemProviderChildren}
-                    data-session-list-item__provider-children
-                    role="list"
-                    aria-label={providerChildrenLabel}
-                  >
-                    {providerChildren.map((child) => (
-                      <span key={child.id} role="listitem">
-                        <ProviderChildNavTarget
-                          className={`${styles.sessionListItemProviderChild} ${styles.providerChildLink}`}
-                          data-session-list-item__provider-child
-                          href={providerChildSessionHref(
-                            basePath,
-                            projectId,
-                            sessionId,
-                            child.id,
-                          )}
-                        >
-                          <span aria-hidden>↳</span>
-                          <span
-                            className={styles.sessionListItemProviderChildTitle}
-                            data-session-list-item__provider-child-title
-                          >
-                            {providerChildTitle(
-                              child,
-                              t("providerChildFallback"),
-                            )}
-                          </span>
-                          {child.agentType &&
-                            child.agentType !==
-                              providerChildTitle(
-                                child,
-                                t("providerChildFallback"),
-                              ) && (
-                              <span
-                                className={
-                                  styles.sessionListItemProviderChildType
-                                }
-                                data-session-list-item__provider-child-type
-                              >
-                                {child.agentType}
-                              </span>
-                            )}
-                        </ProviderChildNavTarget>
-                      </span>
-                    ))}
-                  </span>
-                )}
+                <SessionProviderChildrenCards
+                  basePath={basePath}
+                  projectId={projectId}
+                  sessionId={sessionId}
+                  providerChildren={providerChildren}
+                  label={providerChildrenLabel}
+                  onSelectCard={
+                    isSelectionMode && onSelect
+                      ? (shiftKey) => onSelect(sessionId, !isSelected, shiftKey)
+                      : undefined
+                  }
+                />
               </SessionCardLeadingLayout>
             ) : (
               // Compact mode: single line with badges
@@ -1276,60 +1375,33 @@ function SessionListItemRow({
           </Link>
         )}
 
-        {/* Only show menu when provider is available (required for clone) */}
-        {provider && showMenu && (
-          <SessionMenu
-            controlRef={menuControlRef}
-            sessionId={sessionId}
-            projectId={projectId}
-            isStarred={isStarred ?? false}
-            isArchived={isArchived ?? false}
-            hasUnread={hasUnread ?? false}
-            provider={provider}
-            onToggleStar={handleToggleStar}
-            sidebarCategory={sidebarCategory}
-            sidebarCategoryNames={sidebarCategoryNames}
-            onSetSidebarCategory={
-              sidebarCategoryNames ? handleSetSidebarCategory : undefined
+        {mode === "card" ? (
+          <SessionCardActions
+            flush={searchPreviews !== undefined}
+            displayTitle={displayTitle}
+            onStartSelect={
+              onStartSelect ? () => onStartSelect(sessionId) : undefined
             }
-            onToggleArchive={handleToggleArchive}
-            onToggleRead={handleToggleRead}
-            onRename={() => {
-              setRenameValue(displayTitle);
-              setIsEditing(true);
-            }}
-            onCopyPrompt={copyPromptText ? handleCopyPrompt : undefined}
-            onOpenNewTab={handleOpenNewTab}
-            onShare={
-              publicShareMenuVisible ? () => setShowShareModal(true) : undefined
-            }
-            useEllipsisIcon
-            overlayTrigger
-            onOpenChange={handleMenuOpenChange}
-            className={styles.sessionListItemMenu}
+            isSelectionMode={isSelectionMode}
+            mailFlag={cardMailFlag}
+            menu={sessionMenuNode}
           />
+        ) : (
+          sessionMenuNode
         )}
       </div>
       {searchPreviews !== undefined && (
         <div className={styles.searchPreviews}>{searchPreviews}</div>
       )}
       <span className={styles.questions}>
-        {nonHumanUserTurn && (
+        {mode === "compact" && nonHumanUserTurn && (
           <Link
             to={linkTo(nonHumanTurnHref)}
             state={linkState}
             className={attentionStyles.flag}
             title={t("nonHumanUserTurnFlag")}
             aria-label={t("nonHumanUserTurnFlag")}
-            onClick={(event) => {
-              event.stopPropagation();
-              if (event.metaKey || event.ctrlKey || event.shiftKey) {
-                event.preventDefault();
-                openInNewTab(nonHumanTurnHref);
-                return;
-              }
-              onNavigate?.();
-            }}
+            onClick={handleMailFlagClick}
             onAuxClick={auxClickOpens(nonHumanTurnHref)}
           >
             <svg
@@ -1360,93 +1432,26 @@ function SessionListItemRow({
         />
       </span>
 
-      {mode === "compact" &&
-        codexWorkers.length > 0 &&
-        providerChildrenExpanded && (
-          <SidebarSessionChildren
-            id={providerChildrenOutlineId}
-            {...{ basePath, projectId, sessionId, providerChildren }}
-            {...{ codexWorkers, onNavigate, clearPreview }}
-          />
-        )}
+      {mode === "compact" && providerChildrenExpanded && (
+        <SidebarSessionChildren
+          {...{ basePath, projectId, sessionId, codexWorkers, clearPreview }}
+          {...{ id: providerChildrenOutlineId, providerChildren, onNavigate }}
+        />
+      )}
       {mode === "compact" &&
         providerChildren.length > 0 &&
         !codexWorkers.length &&
         providerChildrenExpanded && (
-          <ul
+          <SessionProviderChildrenOutline
             id={providerChildrenOutlineId}
-            className={styles.providerChildrenOutline}
-            aria-label={providerChildrenLabel}
-            onPointerEnter={(event) => {
-              event.stopPropagation();
-              clearPreview();
-            }}
-          >
-            {providerChildren.map((child) => {
-              const childTitle = providerChildTitle(
-                child,
-                t("providerChildFallback"),
-              );
-              const activityLevel =
-                providerChildActivity.get(child.id) ?? "older";
-              const activityAge = formatBriefAge(child.updatedAt);
-              return (
-                <li
-                  key={child.id}
-                  className={styles.providerChildrenOutlineItem}
-                >
-                  <Link
-                    to={providerChildSessionHref(
-                      basePath,
-                      projectId,
-                      sessionId,
-                      child.id,
-                    )}
-                    className={styles.providerChildrenOutlineLink}
-                    title={
-                      activityAge
-                        ? `${childTitle} — ${t("providerChildActivityAge", {
-                            age: activityAge,
-                          })}`
-                        : childTitle
-                    }
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (
-                        !event.metaKey &&
-                        !event.ctrlKey &&
-                        !event.shiftKey &&
-                        !event.altKey
-                      ) {
-                        onNavigate?.();
-                      }
-                    }}
-                    onAuxClick={(event) => event.stopPropagation()}
-                  >
-                    <span
-                      className={`${styles.providerChildrenActivity} ${
-                        activityLevel === "latest"
-                          ? styles.providerChildrenActivityLatest
-                          : activityLevel === "recent"
-                            ? styles.providerChildrenActivityRecent
-                            : ""
-                      }`}
-                      data-activity={activityLevel}
-                      aria-hidden
-                    />
-                    <span className={styles.providerChildrenOutlineTitle}>
-                      {childTitle}
-                    </span>
-                    {child.agentType && child.agentType !== childTitle && (
-                      <span className={styles.providerChildrenOutlineType}>
-                        {child.agentType}
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
+            basePath={basePath}
+            projectId={projectId}
+            sessionId={sessionId}
+            providerChildren={providerChildren}
+            label={providerChildrenLabel}
+            onClearPreview={clearPreview}
+            onNavigate={onNavigate}
+          />
         )}
 
       {showShareModal &&

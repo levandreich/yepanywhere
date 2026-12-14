@@ -1,5 +1,6 @@
 import {
   ALL_PERMISSION_MODES,
+  type AgentAuthRouterSessionSize,
   type PermissionRules,
   type PromptSuggestionMode,
   type ProviderName,
@@ -38,6 +39,10 @@ export interface StartSessionBody {
   routerPoolId?: string;
   routerPolicy?: string;
   routerClaudeAiConnectors?: boolean;
+  /** Codex pool creation only: allow spending paid credits past the plan limit. */
+  routerAllowCredits?: boolean;
+  /** Pool creation only: capacity hint for the fresh admission. */
+  routerSessionSize?: AgentAuthRouterSessionSize;
   creationProvenance?: SessionCreationProvenance;
   computerControl?: boolean;
   machineControl?: boolean;
@@ -80,6 +85,48 @@ export interface StartSessionBody {
   workstreamId?: unknown;
 }
 
+/** Credit consent is a Codex pool admission choice; refuse it before creation is accepted. */
+export function routerCreditsError(body: {
+  provider?: unknown;
+  routerPoolId?: unknown;
+  routerAllowCredits?: unknown;
+}): string | undefined {
+  if (body.routerAllowCredits === undefined) return undefined;
+  if (typeof body.routerAllowCredits !== "boolean")
+    return "routerAllowCredits must be true or false";
+  if (body.provider !== "codex" || !body.routerPoolId)
+    return "routerAllowCredits requires a Codex routerPoolId";
+  return undefined;
+}
+
+const ROUTER_SESSION_SIZES: readonly string[] = ["small", "standard", "large"];
+
+/** A session size hint is a pool admission choice; refuse it before creation is accepted. */
+export function routerSessionSizeError(body: {
+  routerPoolId?: unknown;
+  routerSessionSize?: unknown;
+}): string | undefined {
+  if (body.routerSessionSize === undefined) return undefined;
+  if (
+    typeof body.routerSessionSize !== "string" ||
+    !ROUTER_SESSION_SIZES.includes(body.routerSessionSize)
+  )
+    return "routerSessionSize must be small, standard or large";
+  if (!body.routerPoolId) return "routerSessionSize requires routerPoolId";
+  return undefined;
+}
+
+/** Router selection belongs to creation; a continued session keeps its pin. */
+export function namesRouterSelection(body: StartSessionBody): boolean {
+  return (
+    body.routerAccountId !== undefined ||
+    body.routerPoolId !== undefined ||
+    body.routerPolicy !== undefined ||
+    body.routerClaudeAiConnectors !== undefined ||
+    body.routerSessionSize !== undefined
+  );
+}
+
 export function hasSessionMessageContent(body: StartSessionBody): boolean {
   return (
     typeof body.message === "string" &&
@@ -95,6 +142,10 @@ export interface CreateSessionBody {
   routerPoolId?: string;
   routerPolicy?: string;
   routerClaudeAiConnectors?: boolean;
+  /** Codex pool creation only: allow spending paid credits past the plan limit. */
+  routerAllowCredits?: boolean;
+  /** Pool creation only: capacity hint for the fresh admission. */
+  routerSessionSize?: AgentAuthRouterSessionSize;
   creationProvenance?: SessionCreationProvenance;
   computerControl?: boolean;
   machineControl?: boolean;

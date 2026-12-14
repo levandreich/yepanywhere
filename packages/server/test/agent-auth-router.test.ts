@@ -10,7 +10,10 @@ import type { ProjectScanner } from "../src/projects/scanner.js";
 import { createProcessesRoutes } from "../src/routes/processes.js";
 import { createSessionsRoutes } from "../src/routes/sessions.js";
 import { createAgentAuthRouterRoutes } from "../src/routes/agent-auth-router.js";
-import { AgentAuthRouter } from "../src/services/AgentAuthRouter.js";
+import {
+  AgentAuthRouter,
+  routerSelectionFromBinding,
+} from "../src/services/AgentAuthRouter.js";
 import { routerTransport } from "../src/services/agent-auth-router-transport.js";
 import { structuredErrorHandler } from "../src/middleware/error-handler.js";
 import {
@@ -194,6 +197,147 @@ describe.skipIf(process.platform === "win32")(
           { serviceTier: "priority" },
         ),
       ).rejects.toThrow("Update AAR");
+    });
+    it("asks for credit consent, retries the refused creation with it and keeps it on resume", async () => {
+      const f = await fixture(true, true, true);
+      await f.connector.connect(f.socketPath);
+      const consent = { routerAllowCredits: true };
+      const start = (id: string, settings?: { routerAllowCredits?: boolean }) =>
+        f.connector.launch(
+          id,
+          "codex",
+          "fixture-model",
+          undefined,
+          "pool",
+          undefined,
+          settings,
+        );
+      await expect(start("old-router", consent)).rejects.toThrow(
+        "Update AAR to allow Codex credits",
+      );
+      expect(f.requests.some((r) => r.path === "/v1/pools/prepare")).toBe(
+        false,
+      );
+      await expect(
+        f.connector.launch(
+          "claude",
+          "claude",
+          "fixture-model",
+          undefined,
+          "pool",
+          undefined,
+          consent,
+        ),
+      ).rejects.toThrow("Invalid router credit option");
+      f.requireCredits();
+      expect((await f.connector.selection("codex"))?.creditsSelection).toBe(
+        true,
+      );
+      const refused = await start("credits").catch((e: unknown) => e);
+      expect(refused).toMatchObject({
+        status: 409,
+        code: "credits-required",
+      });
+      expect((refused as Error).message).toContain(
+        "Codex credits are available (balance 58833)",
+      );
+      expect((refused as Error).message).toContain("routerAllowCredits: true");
+      assert(await start("credits", consent), "Expected a credit-backed pin");
+      await start("credits");
+      const prepares = f.requests.filter((r) => r.path === "/v1/pools/prepare");
+      expect(prepares.map((r) => r.body.allowCredits)).toEqual([
+        undefined,
+        true,
+        true,
+      ]);
+      expect(prepares[2]?.body).toEqual(prepares[1]?.body);
+      expect(prepares[1]?.body.id).not.toBe(prepares[0]?.body.id);
+    });
+    it("sends a creation's session size to pool admission, repeats it on retry and never inherits it", async () => {
+      const f = await fixture(true);
+      await f.connector.connect(f.socketPath);
+      const pool = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      const start = (
+        id: string,
+        routerSessionSize?: unknown,
+        poolId: string | null = pool,
+      ) =>
+        f.connector.launch(
+          id,
+          "codex",
+          "fixture-model",
+          undefined,
+          poolId ?? undefined,
+          poolId ? "round-robin" : undefined,
+          routerSessionSize === undefined
+            ? undefined
+            : { routerSessionSize: routerSessionSize as "large" },
+        );
+      const prepares = () =>
+        f.requests.filter((r) => r.path === "/v1/pools/prepare");
+      await expect(start("old-router", "large")).rejects.toMatchObject({
+        status: 409,
+        code: "unsupported",
+        message: "Update AAR to use session size hints.",
+      });
+      expect(prepares()).toHaveLength(0);
+      expect((await f.connector.selection("codex"))?.sessionSizeSelection).toBe(
+        false,
+      );
+      await expect(start("invalid", "huge")).rejects.toThrow(
+        "Invalid router session size",
+      );
+      await expect(start("no-pool", "small", null)).rejects.toThrow(
+        "Invalid router session size",
+      );
+      f.sessionSizes();
+      expect((await f.connector.selection("codex"))?.sessionSizeSelection).toBe(
+        true,
+      );
+
+      // A lost commit resumes through the persisted allocation, which keeps
+      // the original prepare request, size included.
+      f.loseCommit();
+      await expect(start("sized", "large")).rejects.toThrow();
+      const restarted = new AgentAuthRouter(f.root, f.metadata);
+      const resumed = await restarted.launch("sized", "codex", "fixture-model");
+      expect(resumed?.accountId).toBe("account");
+      expect(prepares().map((r) => r.body.sessionSize)).toEqual([
+        "large",
+        "large",
+      ]);
+      expect(prepares()[1]?.body).toEqual(prepares()[0]?.body);
+
+      // The size stays out of the session's binding and anything derived from it.
+      const ref = f.metadata.getMetadata("sized")?.routerBinding;
+      assert(ref, "Expected the sized session's binding");
+      expect(ref).not.toHaveProperty("sessionSize");
+      expect(routerSelectionFromBinding(ref)).toEqual({
+        routerPoolId: pool,
+        routerPolicy: "round-robin",
+      });
+      await restarted.inheritBinding("sized", "copy");
+      await restarted.launch("copy", "codex", "fixture-model");
+      expect(prepares()[2]?.body).toMatchObject({
+        id: f.metadata.getMetadata("copy")?.routerBinding?.id,
+        policy: "manual",
+      });
+      expect(prepares()[2]?.body).not.toHaveProperty("sessionSize");
+
+      // A creation refused before commit retries afresh with its size again.
+      f.rejectPoolPrepare();
+      await expect(start("refused", "small")).rejects.toThrow(
+        "no eligible pool account",
+      );
+      f.acceptPoolPrepare();
+      await start("refused", "small");
+      const [refused, retried] = prepares().slice(3);
+      expect(refused?.body.sessionSize).toBe("small");
+      expect(retried?.body.sessionSize).toBe("small");
+      expect(retried?.body.id).not.toBe(refused?.body.id);
+
+      await start("unsized");
+      expect(prepares().at(-1)?.body).not.toHaveProperty("sessionSize");
     });
     it("persists requested thinking, returns the pinned model metadata and refuses unsupported changes", async () => {
       const f = await fixture(true, true, true);
@@ -556,6 +700,35 @@ describe("binding transport check", () => {
     });
   });
   it.each([
+    [["binding-transport-v1"], true, true],
+    [["binding-transport-v1"], false, false],
+    [["binding-transport-v1"], "true", false],
+    [["binding-transport-v1"], undefined, false],
+    [["manual-bindings"], true, false],
+    [["binding-transport-v1", "codex-websocket-v1"], true, true],
+    [["manual-bindings", "codex-websocket-v1"], true, false],
+  ])(
+    "uses the HTTPS inference origin with capabilities %j and WebSockets value %j",
+    (capabilities, advertised, enabled) => {
+      const checked = routerTransport({ ...info, capabilities }, expected, {
+        ...committed,
+        transport: { ...transport, supportsWebsockets: advertised },
+      });
+      const args = codexRouterArguments({
+        ...checked,
+        bindingId: expected.id,
+        accountId: expected.accountId,
+        token: "synthetic-secret",
+      });
+      expect(args).toContain(
+        'model_providers.aar.base_url="https://aar.example.test/codex"',
+      );
+      expect(args).toContain(
+        `model_providers.aar.supports_websockets=${enabled}`,
+      );
+    },
+  );
+  it.each([
     ["a JSON null", null],
     ["no transport", { ...committed, transport: undefined }],
     ["another binding", { ...committed, id: "other" }],
@@ -611,6 +784,22 @@ describe("binding transport check", () => {
       routerTransport(info, antigravity, { ...antigravity, id: "other" }),
     ).toThrow("invalid binding or inference transport");
   });
+  it("ignores WebSockets support in a described Antigravity transport", () => {
+    const antigravity = { ...expected, provider: "antigravity" } as const;
+    expect(
+      routerTransport(info, antigravity, {
+        ...antigravity,
+        transport: {
+          ...transport,
+          basePath: "/antigravity/v2",
+          supportsWebsockets: true,
+        },
+      }),
+    ).toEqual({
+      baseUrl: "https://aar.example.test/antigravity/v2",
+      authMethods: ["bearer"],
+    });
+  });
   it("accepts a prepared binding only where a reservation is expected", () => {
     const prepared = { ...committed, state: "prepared" };
     expect(
@@ -640,9 +829,12 @@ describe.skipIf(process.platform === "win32")(
       // Capabilities that would shape a legacy launch decide nothing here.
       f.serviceTiers();
       f.gatewayTokenHeader();
-      f.describeTransport({
+      const withCatalog = {
         ...gateway,
         modelCatalogPath: "/codex/v2/catalog",
+      };
+      f.describeTransport(withCatalog, {
+        transport: { ...withCatalog, supportsWebsockets: true },
       });
       await f.connector.connect(f.socketPath);
       const codex = await f.connector.launch(
@@ -659,7 +851,13 @@ describe.skipIf(process.platform === "win32")(
       expect(codexRouterArguments(codex!)).toContain(
         'model_providers.aar.model_catalog_url="http://127.0.0.1:8417/codex/v2/catalog"',
       );
-      f.describeTransport(gateway);
+      expect(codexRouterArguments(codex!)).toContain(
+        "model_providers.aar.supports_websockets=true",
+      );
+      f.describeTransport(
+        { ...gateway, supportsWebsockets: true },
+        { transport: gateway },
+      );
       const plain = await f.connector.launch(
         "no-catalog",
         "codex",
@@ -668,6 +866,9 @@ describe.skipIf(process.platform === "win32")(
         pool,
       );
       expect(plain).not.toHaveProperty("modelCatalogUrl");
+      expect(codexRouterArguments(plain!)).toContain(
+        "model_providers.aar.supports_websockets=false",
+      );
       expect(codexRouterArguments(plain!).join(" ")).not.toContain(
         "model_catalog_url",
       );
@@ -675,7 +876,11 @@ describe.skipIf(process.platform === "win32")(
       // Without the dedicated header on this binding, a connector opt-in
       // keeps the token-only transport even though the router supports it.
       f.claudeAccount();
-      f.describeTransport({ ...gateway, basePath: "/claude/v2" });
+      f.describeTransport({
+        ...gateway,
+        basePath: "/claude/v2",
+        supportsWebsockets: true,
+      });
       const connector = new AgentAuthRouter(f.root, f.metadata, async () => ({
         email: "me@example.test",
       }));
@@ -690,6 +895,7 @@ describe.skipIf(process.platform === "win32")(
       );
       expect(claude?.baseUrl).toBe("http://127.0.0.1:8417/claude/v2");
       expect(claude).not.toHaveProperty("claudeAiConnectors");
+      expect(claude).not.toHaveProperty("supportsWebsockets");
       f.describeTransport({
         ...gateway,
         basePath: "/claude/v2",
@@ -764,6 +970,41 @@ describe.skipIf(process.platform === "win32")(
         baseUrl: "http://127.0.0.1:8417/codex/v2",
       });
     });
+    it("refreshes WebSockets support from the committed binding on Codex resume", async () => {
+      const f = await fixture(true);
+      f.describeTransport(gateway);
+      await f.connector.connect(f.socketPath);
+      const first = await f.connector.launch(
+        "resumed",
+        "codex",
+        "fixture-model",
+        undefined,
+        pool,
+      );
+      assert(first);
+      expect(codexRouterArguments(first)).toContain(
+        "model_providers.aar.supports_websockets=false",
+      );
+
+      const pin = { bindingId: first.bindingId, accountId: first.accountId };
+      const webSocketGateway = { ...gateway, supportsWebsockets: true };
+      f.describeTransport(gateway, { transport: webSocketGateway });
+      const enabled = await f.connector.launch("resumed", "codex", undefined);
+      assert(enabled);
+      expect(enabled).toMatchObject({ ...pin, supportsWebsockets: true });
+      expect(codexRouterArguments(enabled)).toContain(
+        "model_providers.aar.supports_websockets=true",
+      );
+
+      f.describeTransport(webSocketGateway, { transport: gateway });
+      const disabled = await f.connector.launch("resumed", "codex", undefined);
+      assert(disabled);
+      expect(disabled).toMatchObject(pin);
+      expect(disabled).not.toHaveProperty("supportsWebsockets");
+      expect(codexRouterArguments(disabled)).toContain(
+        "model_providers.aar.supports_websockets=false",
+      );
+    });
   },
 );
 
@@ -796,20 +1037,21 @@ it("refuses account-selection fields on continuation instead of ignoring them", 
   for (const path of [
     "/sessions/session/messages",
     "/projects/L3RtcC9wcm9qZWN0/sessions/session/resume",
-  ]) {
-    const response = await routes.request(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        message: "continue",
-        routerAccountId: "different",
-      }),
-    });
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({
-      error: expect.stringContaining("retain their pin"),
-    });
-  }
+  ])
+    for (const field of [
+      { routerAccountId: "different" },
+      { routerSessionSize: "small" },
+    ]) {
+      const response = await routes.request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "continue", ...field }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining("retain their pin"),
+      });
+    }
 });
 
 describe.skipIf(process.platform === "win32")("pool launch recovery", () => {

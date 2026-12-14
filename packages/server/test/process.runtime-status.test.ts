@@ -481,6 +481,75 @@ describe("Process", () => {
       controller.finish();
     });
 
+    it("carries a Codex HTTP 413 from retries into the terminal failure", async () => {
+      const controller = createControllableIterator();
+      const process = new Process(controller.iterator, {
+        queue: new MessageQueue(),
+        projectPath: "/test",
+        projectId: "proj-1" as UrlProjectId,
+        sessionId: "sess-1",
+        provider: "codex",
+        idleTimeoutMs: 100,
+      });
+      const rawError =
+        "unexpected status 413 Payload Too Large: request body too large";
+
+      // Codex 0.175.0 resends the same body, reporting each attempt as a
+      // stream disconnect and the final failure as a connection failure.
+      for (const attempt of [1, 2]) {
+        controller.push({
+          type: "error",
+          uuid: `codex-error-retry-${attempt}`,
+          session_id: "sess-1",
+          error: rawError,
+          codexErrorInfo: {
+            responseStreamDisconnected: { httpStatusCode: 413 },
+          },
+          codexWillRetry: true,
+          codexTurnId: "turn-1",
+          codexRetryAttempt: attempt,
+          codexRetryMaxRetries: 5,
+        });
+      }
+      await waitFor(() => {
+        const status = process.getInfo().providerRuntimeStatus;
+        expect(status?.kind === "retrying" && status.eventCount).toBe(2);
+      });
+      expect(process.getInfo().providerRuntimeStatus).toMatchObject({
+        kind: "retrying",
+        reason: "unknown",
+        httpStatus: 413,
+        attempt: 2,
+        message: rawError,
+      });
+
+      controller.push({
+        type: "error",
+        uuid: "codex-error-terminal",
+        session_id: "sess-1",
+        error: rawError,
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 413 } },
+        codexAdditionalDetails: "request body too large",
+        codexWillRetry: false,
+        codexTurnId: "turn-1",
+      });
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus?.kind).toBe("terminal");
+      });
+      expect(process.getInfo().providerRuntimeStatus).toMatchObject({
+        kind: "terminal",
+        provider: "codex",
+        reason: "unknown",
+        httpStatus: 413,
+        message: rawError,
+        details: "request body too large",
+        source: "codex.error",
+        turnId: "turn-1",
+      });
+
+      controller.finish();
+    });
+
     it("distinguishes Codex app-server process exits from failed turns", async () => {
       const controller = createControllableIterator();
       const process = new Process(controller.iterator, {
@@ -750,6 +819,132 @@ describe("Process", () => {
       expect(process.getInfo().providerRuntimeStatus).toBe(null);
       controller.finish();
       await abortPromise;
+    });
+
+    it("records terminal Antigravity quota exhaustion until the next user turn", async () => {
+      vi.spyOn(getLogger(), "warn").mockImplementation(() => undefined);
+      const controller = createControllableIterator();
+      const process = new Process(controller.iterator, {
+        queue: new MessageQueue(),
+        projectPath: "/test",
+        projectId: "proj-1" as UrlProjectId,
+        sessionId: "sess-agy-1",
+        provider: "antigravity",
+        idleTimeoutMs: 100,
+      });
+
+      const quotaShort =
+        "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 134h34m6s.";
+      const quotaFull = `RESOURCE_EXHAUSTED (code 429): ${quotaShort}`;
+
+      controller.push({
+        type: "error",
+        uuid: "6f0e7a6c-9022-4ffc-972c-2814b9011b0f:step-101",
+        session_id: "sess-agy-1",
+        timestamp: "2026-12-10T16:38:40.415Z",
+        error: quotaFull,
+        antigravityHttpStatus: 429,
+        antigravityRpcStatus: "RESOURCE_EXHAUSTED",
+        antigravityRpcReason: "QUOTA_EXHAUSTED",
+        antigravityShortMessage: quotaShort,
+        antigravityQuotaResetAt: "2026-12-16T07:12:47Z",
+      });
+      controller.push({
+        type: "result",
+        session_id: "sess-agy-1",
+      });
+
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus?.kind).toBe("terminal");
+      });
+
+      expect(process.getInfo().providerRuntimeStatus).toEqual({
+        kind: "terminal",
+        provider: "antigravity",
+        reason: "rate_limit",
+        message: quotaShort,
+        details: `Quota resets at 2026-12-16T07:12:47Z\n${quotaFull}`,
+        occurredAt: "2026-12-10T16:38:40.415Z",
+        source: "antigravity.db.error_step",
+      });
+
+      // Next user turn clears the terminal status.
+      controller.push({
+        type: "user",
+        session_id: "sess-agy-1",
+        message: { role: "user", content: "continue" },
+      });
+
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus).toBeNull();
+      });
+
+      controller.finish();
+    });
+
+    it("normalizes Antigravity overloaded (including HTTP 429 capacity) and network errors and ignores user cancels", async () => {
+      vi.spyOn(getLogger(), "warn").mockImplementation(() => undefined);
+      const controller = createControllableIterator();
+      const process = new Process(controller.iterator, {
+        queue: new MessageQueue(),
+        projectPath: "/test",
+        projectId: "proj-1" as UrlProjectId,
+        sessionId: "sess-agy-2",
+        provider: "antigravity",
+        idleTimeoutMs: 100,
+      });
+
+      // Google capacity errors can arrive as HTTP 429 + RESOURCE_EXHAUSTED + MODEL_CAPACITY_EXHAUSTED.
+      controller.push({
+        type: "error",
+        session_id: "sess-agy-2",
+        error: "RESOURCE_EXHAUSTED (code 429): Model capacity exhausted",
+        antigravityHttpStatus: 429,
+        antigravityRpcStatus: "RESOURCE_EXHAUSTED",
+        antigravityRpcReason: "MODEL_CAPACITY_EXHAUSTED",
+      });
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus?.reason).toBe(
+          "overloaded",
+        );
+      });
+      expect(process.getInfo().providerRuntimeStatus?.source).toBe(
+        "antigravity.error",
+      );
+
+      controller.push({
+        type: "error",
+        session_id: "sess-agy-2",
+        error: "There was a network issue connecting to the server.",
+      });
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus?.reason).toBe("network");
+      });
+
+      // Next user turn clears status; a subsequent user-cancel error must not set terminal status.
+      controller.push({
+        type: "user",
+        session_id: "sess-agy-2",
+        message: { role: "user", content: "retry" },
+      });
+      await waitFor(() => {
+        expect(process.getInfo().providerRuntimeStatus).toBeNull();
+      });
+      controller.push({
+        type: "error",
+        session_id: "sess-agy-2",
+        error: "API error (attempt 1): context canceled by user",
+      });
+      controller.push({
+        type: "result",
+        session_id: "sess-agy-2",
+      });
+      await waitFor(() => {
+        expect(process.state.type).toBe("idle");
+      });
+      expect(process.getInfo().providerRuntimeStatus).toBeNull();
+
+      controller.finish();
     });
   });
 });

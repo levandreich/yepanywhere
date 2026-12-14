@@ -35,6 +35,7 @@ export function SidebarSessionChildren({
 }) {
   const { t } = useI18n();
   const { pathname } = useLocation();
+  if (!codexWorkers.length) return null; // without workers the upstream list
   const activity = providerChildActivityLevels([
     ...providerChildren,
     ...codexWorkers.map(workerSummary),

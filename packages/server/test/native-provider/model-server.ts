@@ -319,6 +319,20 @@ export class Exchange {
   }
 
   fail(status: number, message: string, headers: Record<string, string> = {}) {
+    this.failJson(
+      status,
+      {
+        error: { type: "invalid_request_error", code: "owned_error", message },
+      },
+      headers,
+    );
+  }
+
+  failJson(
+    status: number,
+    payload: unknown,
+    headers: Record<string, string> = {},
+  ) {
     if (this.started)
       throw Error("Cannot replace a started stream with an HTTP error");
     this.finished = true;
@@ -326,11 +340,7 @@ export class Exchange {
       "Content-Type": "application/json",
       ...headers,
     });
-    this.response.end(
-      JSON.stringify({
-        error: { type: "invalid_request_error", code: "owned_error", message },
-      }),
-    );
+    this.response.end(JSON.stringify(payload));
   }
 
   private end() {
@@ -546,14 +556,38 @@ export async function modelServer(
     auxiliaryRequests,
     failures,
     blockedConnections,
-    next(): Promise<Exchange> {
+    next(timeoutMs?: number): Promise<Exchange> {
       if (failures.length) return Promise.reject(Error(failures.join("; ")));
       if (closed)
         return Promise.reject(Error("Owned model listener is closed"));
       const value = buffered.shift();
-      return value
-        ? Promise.resolve(value)
-        : new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+      if (value) return Promise.resolve(value);
+      return new Promise((resolve, reject) => {
+        const entry = {
+          resolve: (exchange: Exchange) => {
+            if (timer) clearTimeout(timer);
+            resolve(exchange);
+          },
+          reject: (error: Error) => {
+            if (timer) clearTimeout(timer);
+            reject(error);
+          },
+        };
+        const timer =
+          timeoutMs && timeoutMs > 0
+            ? setTimeout(() => {
+                const index = waiting.indexOf(entry);
+                if (index >= 0) waiting.splice(index, 1);
+                reject(
+                  Error(
+                    `Timed out after ${timeoutMs}ms waiting for next model request (${requests.length} received so far)`,
+                  ),
+                );
+              }, timeoutMs)
+            : undefined;
+        timer?.unref();
+        waiting.push(entry);
+      });
     },
     async close() {
       closed = true;

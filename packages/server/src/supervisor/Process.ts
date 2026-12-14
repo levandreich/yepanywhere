@@ -1,4 +1,21 @@
 import { parseProviderSteeringState } from "@yep-anywhere/shared";
+import {
+  buildNonHumanUserTurn,
+  observeProviderUserTurn,
+} from "./non-human-user-turn.js";
+import {
+  buildAntigravityTerminalStatus,
+  buildClaudeApiRetryStatus,
+  buildClaudeApiTerminalStatus,
+  buildClaudeGatewayCompactionQuotaStatus,
+  buildCodexRetryStatus,
+  buildCodexTerminalStatus,
+  extractMessageText,
+  isClaudeSdkApiErrorMessage,
+  isClaudeSdkApiRetryMessage,
+  isProviderRuntimeProgressMessage,
+  providerRuntimeStatusesEqual,
+} from "./provider-runtime-status.js";
 import { observeProviderInputIds } from "../sdk/providers/creation-runtime-identity.js";
 import { randomUUID } from "node:crypto";
 import type {
@@ -183,7 +200,6 @@ export interface RecapRequestResult {
   syntheticMessage?: DurableRecapMessage;
 }
 
-const CLAUDE_UNBOUNDED_MAX_RETRIES = 2_147_483_647;
 const PROCESS_ABORT_TIMEOUT_MS = 5_000;
 const PID_EXIT_POLL_INTERVAL_MS = 25;
 const MODEL_SWITCH_RETRY_INTERRUPT_PREAMBLE =
@@ -361,371 +377,6 @@ function isClaudeSdkProvider(provider: ProviderName): boolean {
   return isClaudeProviderName(provider);
 }
 
-function isClaudeSdkApiErrorMessage(
-  provider: ProviderName,
-  message: SDKMessage,
-): boolean {
-  return (
-    isClaudeSdkProvider(provider) &&
-    message.type === "assistant" &&
-    message.isApiErrorMessage === true
-  );
-}
-
-function isClaudeSdkApiRetryMessage(
-  provider: ProviderName,
-  message: SDKMessage,
-): boolean {
-  return (
-    isClaudeSdkProvider(provider) &&
-    message.type === "system" &&
-    message.subtype === "api_retry"
-  );
-}
-
-type ProviderRuntimeStatusValue = Exclude<ProviderRuntimeStatus, null>;
-type ProviderRuntimeRetryStatus = Extract<
-  ProviderRuntimeStatusValue,
-  { kind: "retrying" }
->;
-type ProviderRuntimeTerminalStatus = Extract<
-  ProviderRuntimeStatusValue,
-  { kind: "terminal" }
->;
-type ProviderRuntimeReason = ProviderRuntimeStatusValue["reason"];
-
-function readFiniteNumber(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-  return undefined;
-}
-
-function readPositiveInteger(value: unknown): number | undefined {
-  const number = readFiniteNumber(value);
-  if (number === undefined || number <= 0) {
-    return undefined;
-  }
-  return Math.trunc(number);
-}
-
-function readNonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function readCodexHttpStatus(codexErrorInfo: unknown): number | undefined {
-  if (!codexErrorInfo || typeof codexErrorInfo !== "object") {
-    return undefined;
-  }
-  for (const value of Object.values(
-    codexErrorInfo as Record<string, unknown>,
-  )) {
-    if (value && typeof value === "object") {
-      const status = readPositiveInteger(
-        (value as Record<string, unknown>).httpStatusCode,
-      );
-      if (status !== undefined) {
-        return status;
-      }
-    }
-  }
-  return undefined;
-}
-
-function normalizeProviderRuntimeReason(error: unknown): ProviderRuntimeReason {
-  switch (error) {
-    case "rate_limit":
-      return "rate_limit";
-    case "overloaded":
-      return "overloaded";
-    case "server_error":
-      return "server_error";
-    case "network":
-      return "network";
-    default:
-      return "unknown";
-  }
-}
-
-function normalizeMaxRetries(
-  value: unknown,
-): ProviderRuntimeRetryStatus["maxRetries"] | undefined {
-  const maxRetries = readPositiveInteger(value);
-  if (maxRetries === undefined) {
-    return undefined;
-  }
-  return maxRetries >= CLAUDE_UNBOUNDED_MAX_RETRIES ? "unbounded" : maxRetries;
-}
-
-function buildClaudeApiRetryStatus(
-  provider: ProviderName,
-  previous: ProviderRuntimeStatus,
-  message: SDKMessage,
-  receivedAt: Date,
-): ProviderRuntimeRetryStatus {
-  const lastSeenAt = receivedAt.toISOString();
-  const httpStatus = readPositiveInteger(message.error_status);
-  const attempt = readPositiveInteger(message.attempt);
-  const maxRetries = normalizeMaxRetries(message.max_retries);
-  const retryDelayMs = readFiniteNumber(message.retry_delay_ms);
-  const nonNegativeRetryDelayMs =
-    retryDelayMs !== undefined && retryDelayMs >= 0
-      ? Math.trunc(retryDelayMs)
-      : undefined;
-  const retryAt =
-    nonNegativeRetryDelayMs !== undefined
-      ? new Date(receivedAt.getTime() + nonNegativeRetryDelayMs).toISOString()
-      : undefined;
-
-  return {
-    kind: "retrying",
-    provider,
-    reason: normalizeProviderRuntimeReason(message.error),
-    ...(httpStatus !== undefined ? { httpStatus } : {}),
-    startedAt: previous?.kind === "retrying" ? previous.startedAt : lastSeenAt,
-    lastSeenAt,
-    ...(retryAt ? { retryAt } : {}),
-    ...(nonNegativeRetryDelayMs !== undefined
-      ? { retryDelayMs: nonNegativeRetryDelayMs }
-      : {}),
-    ...(attempt !== undefined ? { attempt } : {}),
-    ...(maxRetries !== undefined ? { maxRetries } : {}),
-    eventCount: previous?.kind === "retrying" ? previous.eventCount + 1 : 1,
-    source: "claude.system.api_retry",
-  };
-}
-
-function normalizeClaudeTerminalReason(
-  message: SDKMessage,
-): ProviderRuntimeReason {
-  const httpStatus = readPositiveInteger(message.apiErrorStatus);
-  if (httpStatus === 402 || httpStatus === 429) return "rate_limit";
-  if (httpStatus === 529) return "overloaded";
-
-  const providerReason = normalizeProviderRuntimeReason(message.error);
-  if (providerReason !== "unknown") return providerReason;
-  return httpStatus !== undefined && httpStatus >= 500
-    ? "server_error"
-    : "unknown";
-}
-
-function buildClaudeApiTerminalStatus(
-  provider: ProviderName,
-  message: SDKMessage,
-  receivedAt: Date,
-): ProviderRuntimeTerminalStatus | null {
-  if (!isClaudeSdkApiErrorMessage(provider, message)) return null;
-  return {
-    kind: "terminal",
-    provider,
-    reason: normalizeClaudeTerminalReason(message),
-    message: extractMessageText(message) ?? "Claude API request failed",
-    occurredAt: receivedAt.toISOString(),
-    source: "claude.assistant.api_error",
-  };
-}
-
-function readClaudeGatewayCompactionQuotaMessage(
-  provider: ProviderName,
-  message: SDKMessage,
-): string | null {
-  if (
-    provider !== "claude-gateway" ||
-    message.type !== "system" ||
-    message.subtype !== "local_command"
-  ) {
-    return null;
-  }
-  const content = readNonEmptyString(message.content);
-  const prefix =
-    "<local-command-stderr>Error during compaction: API Error: 402 ";
-  const suffix = "</local-command-stderr>";
-  if (!content?.startsWith(prefix) || !content.endsWith(suffix)) return null;
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(content.slice(prefix.length, -suffix.length));
-  } catch {
-    return null;
-  }
-  const error =
-    payload && typeof payload === "object"
-      ? (payload as Record<string, unknown>).error
-      : null;
-  if (!error || typeof error !== "object") return null;
-  const fields = error as Record<string, unknown>;
-  if (fields.code !== "quota_exceeded") return null;
-  return readNonEmptyString(fields.message) ?? "Claude Gateway quota exceeded";
-}
-
-function buildClaudeGatewayCompactionQuotaStatus(
-  provider: ProviderName,
-  message: SDKMessage,
-  receivedAt: Date,
-): ProviderRuntimeTerminalStatus | null {
-  const quotaMessage = readClaudeGatewayCompactionQuotaMessage(
-    provider,
-    message,
-  );
-  if (!quotaMessage) return null;
-  return {
-    kind: "terminal",
-    provider,
-    reason: "rate_limit",
-    message: quotaMessage,
-    occurredAt: receivedAt.toISOString(),
-    source: "claude.system.local_command.compaction",
-  };
-}
-
-function normalizeCodexTerminalReason(
-  codexErrorInfo: unknown,
-): ProviderRuntimeReason {
-  switch (codexErrorInfo) {
-    case "serverOverloaded":
-    case "policyCapacityUnavailable":
-      return "overloaded";
-    case "usageLimitExceeded":
-    case "sessionBudgetExceeded":
-    case "apiKeySpendLimitExceeded":
-    case "projectSpendLimitExceeded":
-    case "organizationSpendLimitExceeded":
-    case "rateLimitExceeded":
-    case "flexUnavailable":
-      return "rate_limit";
-    case "internalServerError":
-      return "server_error";
-    default:
-      break;
-  }
-
-  if (codexErrorInfo && typeof codexErrorInfo === "object") {
-    const keys = Object.keys(codexErrorInfo as Record<string, unknown>);
-    if (
-      keys.some((key) =>
-        [
-          "httpConnectionFailed",
-          "responseStreamConnectionFailed",
-          "responseStreamDisconnected",
-        ].includes(key),
-      )
-    ) {
-      return "network";
-    }
-  }
-
-  return "unknown";
-}
-
-function buildCodexRetryStatus(
-  provider: ProviderName,
-  previous: ProviderRuntimeStatus,
-  message: SDKMessage,
-  receivedAt: Date,
-): ProviderRuntimeRetryStatus | null {
-  if (
-    provider !== "codex" ||
-    message.type !== "error" ||
-    message.codexWillRetry !== true
-  ) {
-    return null;
-  }
-
-  const lastSeenAt = receivedAt.toISOString();
-  const httpStatus = readCodexHttpStatus(message.codexErrorInfo);
-  const providerMessage = readNonEmptyString(message.error);
-  const details = readNonEmptyString(message.codexAdditionalDetails);
-  const turnId = readNonEmptyString(message.codexTurnId);
-  const requestId = readNonEmptyString(message.codexRequestId);
-  const retryDelayMs = readFiniteNumber(message.codexRetryDelayMs);
-  const nonNegativeRetryDelayMs =
-    retryDelayMs !== undefined && retryDelayMs >= 0
-      ? Math.trunc(retryDelayMs)
-      : undefined;
-  const retryAt =
-    nonNegativeRetryDelayMs !== undefined
-      ? new Date(receivedAt.getTime() + nonNegativeRetryDelayMs).toISOString()
-      : undefined;
-  const attempt = readPositiveInteger(message.codexRetryAttempt);
-  const maxRetries = readPositiveInteger(message.codexRetryMaxRetries);
-
-  return {
-    kind: "retrying",
-    provider,
-    reason: normalizeCodexTerminalReason(message.codexErrorInfo),
-    ...(httpStatus !== undefined ? { httpStatus } : {}),
-    startedAt: previous?.kind === "retrying" ? previous.startedAt : lastSeenAt,
-    lastSeenAt,
-    ...(retryAt ? { retryAt } : {}),
-    ...(nonNegativeRetryDelayMs !== undefined
-      ? { retryDelayMs: nonNegativeRetryDelayMs }
-      : {}),
-    ...(attempt !== undefined ? { attempt } : {}),
-    ...(maxRetries !== undefined ? { maxRetries } : {}),
-    eventCount: previous?.kind === "retrying" ? previous.eventCount + 1 : 1,
-    source: "codex.error",
-    ...(providerMessage ? { message: providerMessage } : {}),
-    ...(details ? { details } : {}),
-    ...(turnId ? { turnId } : {}),
-    ...(requestId ? { requestId } : {}),
-  };
-}
-
-function buildCodexTerminalStatus(
-  provider: ProviderName,
-  message: SDKMessage,
-  receivedAt: Date,
-): ProviderRuntimeTerminalStatus | null {
-  if (
-    provider !== "codex" ||
-    message.type !== "error" ||
-    message.codexWillRetry !== false
-  ) {
-    return null;
-  }
-
-  const errorMessage = readNonEmptyString(message.error) ?? "Codex turn failed";
-  const turnId = readNonEmptyString(message.codexTurnId);
-  const requestId = readNonEmptyString(message.codexRequestId);
-  const details = readNonEmptyString(message.codexAdditionalDetails);
-  const isProcessExit = message.codexErrorScope === "app_server_process";
-
-  return {
-    kind: "terminal",
-    provider,
-    reason: isProcessExit
-      ? "server_error"
-      : normalizeCodexTerminalReason(message.codexErrorInfo),
-    message: errorMessage,
-    occurredAt: receivedAt.toISOString(),
-    source: isProcessExit ? "codex.app_server_process" : "codex.error",
-    ...(turnId ? { turnId } : {}),
-    ...(requestId ? { requestId } : {}),
-    ...(details ? { details } : {}),
-    ...(isProcessExit ? { scope: "provider_process" as const } : {}),
-  };
-}
-
-function providerRuntimeStatusesEqual(
-  a: ProviderRuntimeStatus,
-  b: ProviderRuntimeStatus,
-): boolean {
-  if (a === b) return true;
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-function isProviderRuntimeProgressMessage(message: SDKMessage): boolean {
-  return (
-    message.type === "assistant" ||
-    message.type === "stream_event" ||
-    message.type === "result"
-  );
-}
-
 /** Control-plane updates are observable, but do not make a transcript unread. */
 function isProviderContentMessage(message: SDKMessage): boolean {
   if (message.type === "system") {
@@ -806,22 +457,6 @@ function isProviderWorkWakeMessage(message: SDKMessage): boolean {
     return subtype !== undefined && WAKE_WORK_SYSTEM_SUBTYPES.has(subtype);
   }
   return WAKE_WORK_MESSAGE_TYPES.has(message.type);
-}
-
-function extractMessageText(message: SDKMessage): string | undefined {
-  const content = message.message?.content;
-  if (typeof content === "string") {
-    return content.trim() || undefined;
-  }
-  if (!Array.isArray(content)) {
-    return undefined;
-  }
-  const text = content
-    .map((block) => (block.type === "text" ? block.text : undefined))
-    .filter((part): part is string => !!part)
-    .join("\n")
-    .trim();
-  return text || undefined;
 }
 
 function describeClaudeSdkApiError(message: SDKMessage): string {
@@ -2055,6 +1690,16 @@ export class Process {
     );
     if (terminalStatus) {
       this.setProviderRuntimeStatus(terminalStatus);
+      return;
+    }
+
+    const antigravityTerminalStatus = buildAntigravityTerminalStatus(
+      this.provider,
+      message,
+      receivedAt,
+    );
+    if (antigravityTerminalStatus) {
+      this.setProviderRuntimeStatus(antigravityTerminalStatus);
       return;
     }
 
@@ -3668,21 +3313,13 @@ export class Process {
   }
 
   private emitNonHumanUserTurn(message: UserMessage, uuid: string): void {
-    const sourceSessionId = message.metadata?.sourceSessionId;
-    if (
-      !sourceSessionId ||
-      sourceSessionId === this._sessionId ||
-      isHiddenInjectedMessage(message)
-    )
-      return;
-    this.emit({
-      type: "non-human-user-turn",
-      turn: {
-        messageId: uuid,
-        sourceSessionId,
-        timestamp: new Date().toISOString(),
-      },
-    });
+    const turn = buildNonHumanUserTurn(
+      this._sessionId,
+      message,
+      uuid,
+      isHiddenInjectedMessage(message),
+    );
+    if (turn) this.emit({ type: "non-human-user-turn", turn });
   }
 
   /**
@@ -5408,30 +5045,33 @@ export class Process {
             message.slash_command_inventory as SlashCommand[];
         }
 
-        // Store message in history for replay to late-joining clients.
-        // Exclude stream_event messages - they're transient streaming deltas that
-        // are redundant once the final assistant message arrives. Replaying them
-        // causes flickering as the last message appears to stream in again.
-        // Same-uuid user rows are the provider re-yielding a turn Process
-        // already echoed at queue time.
-        const isDuplicateUserEcho =
-          message.type === "user" &&
-          !isProviderToolResult(message) &&
-          Boolean(message.uuid) &&
-          (this.currentBucket.some((m) => m.uuid === message.uuid) ||
-            this.previousBucket.some((m) => m.uuid === message.uuid));
-        if (shouldEmitMessage(message) && message.type !== "stream_event") {
-          if (!isDuplicateUserEcho) {
-            this.bufferForReplay(message);
-          }
+        // Buffer non-stream_event messages for replay; retire steer echoes once emitted.
+        const isProviderUserTurn =
+          message.type === "user" && !isProviderToolResult(message);
+        const userTurnObservation = isProviderUserTurn
+          ? observeProviderUserTurn(
+              message,
+              [this.currentBucket, this.previousBucket],
+              this.activeSteerEchoes,
+            )
+          : undefined;
+        if (userTurnObservation?.resolvedTurnId) {
+          this.emit({
+            type: "non-human-user-turn-id-resolved",
+            ...userTurnObservation.resolvedTurnId,
+          });
         }
+        const isDuplicateUserEcho =
+          userTurnObservation?.isDuplicateUserEcho ?? false;
+        if (
+          shouldEmitMessage(message) &&
+          message.type !== "stream_event" &&
+          !isDuplicateUserEcho
+        )
+          this.bufferForReplay(message);
 
-        // Capture assistant text for the recap buffer (topics/recaps.md).
-        // Stream_event partials are skipped — we only want completed assistant
-        // turns so the recap input is coherent. A slash command's own output
-        // arrives in the same assistant shape but is neither agent prose nor
-        // agent activity, so it belongs in neither the recap buffer nor the
-        // activity counter.
+        // Capture completed assistant text for recaps (topics/recaps.md),
+        // excluding local slash-command output from recaps and activity counts.
         if (message.type === "assistant" && !isLocalCommandEchoTurn(message)) {
           this._assistantActivityVersion += 1;
           const text = extractMessageText(message);

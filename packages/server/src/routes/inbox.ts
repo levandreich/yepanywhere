@@ -29,6 +29,7 @@ import type { RetainedSessionCollections } from "../services/RetainedSessionColl
 import type { GlobalSessionsDeps } from "./global-sessions.js";
 import { retainedSessionQuery } from "../services/retained-session-query.js";
 import { accessibleProjectIdsForRequest } from "./global-sessions.js";
+import { sessionListTiming } from "./session-list-timing.js";
 import type { SessionIndexService } from "../indexes/index.js";
 import { SourceVersionedSingleFlight } from "../lib/sourceVersionedSingleFlight.js";
 import { getLogger } from "../logging/logger.js";
@@ -128,6 +129,7 @@ export type InboxProviderRuntimeStatus =
       | "kind"
       | "provider"
       | "reason"
+      | "httpStatus"
       | "message"
       | "occurredAt"
       | "source"
@@ -220,6 +222,9 @@ function summarizeProviderRuntimeStatus(
       kind: "terminal",
       provider: status.provider,
       reason: status.reason,
+      ...(status.httpStatus !== undefined
+        ? { httpStatus: status.httpStatus }
+        : {}),
       message: message ?? "",
       occurredAt: status.occurredAt,
       source: status.source,
@@ -265,6 +270,7 @@ function getActiveProjectQueueSessionIds(
 
 export function createInboxRoutes(deps: InboxDeps): Hono {
   const routes = new Hono();
+  routes.use("*", sessionListTiming("inbox"));
 
   const collectionGeneration = new SessionCollectionGeneration(
     deps.eventBus,

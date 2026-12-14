@@ -20,6 +20,7 @@ export const agentCatalogRequest = z
       "selection",
       "sessions",
       "session",
+      "followSession",
       "conversation",
       "followConversation",
       "createSession",
@@ -35,6 +36,15 @@ export const agentCatalogRequest = z
       "respond",
       "cancel",
       "stop",
+      "schedules",
+      "createSchedule",
+      "schedule",
+      "updateSchedule",
+      "pauseSchedule",
+      "resumeSchedule",
+      "deleteSchedule",
+      "runSchedule",
+      "scheduleRuns",
     ]),
     input: z
       .object({
@@ -45,6 +55,7 @@ export const agentCatalogRequest = z
         body: z.unknown().optional(),
         pendingRequestId: z.string().max(4096).optional(),
         inputId: z.string().min(1).max(256).optional(),
+        scheduleId: z.string().min(1).max(128).optional(),
         http: httpRequestSchema.optional(),
         unknownRoute: z.boolean().optional(),
         launch: launchContextSchema.optional(),
@@ -74,6 +85,7 @@ export function agentCatalogInput(
     http: input.http,
     pendingRequestId: input.pendingRequestId,
     inputId: input.inputId,
+    scheduleId: input.scheduleId,
     unknownRoute: input.unknownRoute,
   };
 }

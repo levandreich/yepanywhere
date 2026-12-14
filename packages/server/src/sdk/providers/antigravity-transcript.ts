@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { SlashCommand } from "@yep-anywhere/shared";
 import {
+  type AntigravityAskQuestionOutcome,
+  type AntigravityNormalizedAskQuestionInput,
+  isAntigravityAskQuestionUpdate,
+  normalizeAntigravityAskQuestionInput,
+  parseAntigravityAskQuestionAnswers,
+} from "../../sessions/antigravity-ask-question.js";
+import {
   type AntigravitySubagentCall,
   formatSpawnAgentResult,
   isAntigravityInvokeSubagent,
@@ -53,11 +60,20 @@ export class AntigravityTranscript {
   // Its most recent calls (a passive transcript lasts until the next prompt).
   private tools = new Map<string, SDKMessage>();
   private subagents = new Map<string, AntigravitySubagentCall>();
+  private askQuestions = new Map<
+    string,
+    AntigravityNormalizedAskQuestionInput
+  >();
+  private hasTrailingAssistantText = false;
 
   /** Message IDs are `<prefix>:<n>`, numbered in arrival order. */
   constructor(
     private readonly sessionId: string,
     private readonly prefix = sessionId,
+    private readonly askQuestionOutcomes?: Map<
+      string,
+      AntigravityAskQuestionOutcome
+    >,
   ) {}
 
   private stamp(): { timestamp: string } {
@@ -78,6 +94,16 @@ export class AntigravityTranscript {
     if (!this.text || this.text.settled) return undefined;
     this.text.settled = true;
     return this.copy(this.text);
+  }
+
+  /** Whether the turn emitted assistant text after any tool calls or steers. */
+  get endedWithAssistantText(): boolean {
+    return this.hasTrailingAssistantText;
+  }
+
+  /** Reset trailing assistant-text tracking when a new steer starts mid-turn. */
+  resetTrailingAssistantText(): void {
+    this.hasTrailingAssistantText = false;
   }
 
   /** Commits the open text block: the same id without `_isStreaming`. */
@@ -158,6 +184,9 @@ export class AntigravityTranscript {
         typeof content.text !== "string"
       )
         return [];
+      if (kind === "agent_message_chunk" && content.text.length > 0) {
+        this.hasTrailingAssistantText = true;
+      }
       const out: SDKMessage[] = [];
       if (this.text?.kind !== kind) {
         const committed = this.close();
@@ -204,18 +233,24 @@ export class AntigravityTranscript {
       return out;
     }
     if (kind !== "tool_call" && kind !== "tool_call_update") return [];
+    this.hasTrailingAssistantText = false;
     const committed = this.close();
     const out = committed ? [committed] : [];
     const id = update.toolCallId;
     if (!id) return out;
     if (kind === "tool_call") {
       const isSubagent = isAntigravityInvokeSubagent(update);
+      const askQuestionInput =
+        !isSubagent && isAntigravityAskQuestionUpdate(update)
+          ? normalizeAntigravityAskQuestionInput(update.rawInput)
+          : undefined;
       let message = this.tools.get(id);
       if (!message) {
         const subagentInput = isSubagent
           ? normalizeInvokeSubagentInput(update.rawInput)
           : undefined;
-        const normalizedInput = subagentInput ?? update.rawInput ?? {};
+        const normalizedInput =
+          subagentInput ?? askQuestionInput ?? update.rawInput ?? {};
         if (subagentInput) {
           this.subagents.set(id, {
             toolUseId: id,
@@ -230,6 +265,10 @@ export class AntigravityTranscript {
               : {}),
           });
         }
+        if (askQuestionInput) {
+          this.askQuestions.set(id, askQuestionInput);
+          trimOldest(this.askQuestions);
+        }
         message = {
           type: "assistant",
           uuid: `${id}:call`,
@@ -243,7 +282,9 @@ export class AntigravityTranscript {
                 id,
                 name: isSubagent
                   ? "spawn_agent"
-                  : update.title || "Antigravity tool",
+                  : askQuestionInput
+                    ? "AskUserQuestion"
+                    : update.title || "Antigravity tool",
                 input: normalizedInput,
               },
             ],
@@ -266,6 +307,25 @@ export class AntigravityTranscript {
       subagent.completed = update.status === "completed";
       subagent.failed = update.status === "failed";
     }
+    const askQuestion = this.askQuestions.get(id);
+    const askOutcome = this.askQuestionOutcomes?.get(id);
+    if (askOutcome) this.askQuestionOutcomes?.delete(id);
+    const content =
+      askQuestion && update.status === "completed" && askOutcome
+        ? askOutcome.formattedText
+        : rawContent;
+    const toolUseResult =
+      askQuestion && update.status === "completed"
+        ? {
+            questions: askQuestion.questions,
+            answers:
+              askOutcome?.answers ??
+              parseAntigravityAskQuestionAnswers(
+                askQuestion.questions,
+                content,
+              ),
+          }
+        : undefined;
     const message: SDKMessage = {
       type: "user",
       uuid: `${id}:result`,
@@ -277,11 +337,12 @@ export class AntigravityTranscript {
           {
             type: "tool_result",
             tool_use_id: id,
-            content: rawContent,
+            content,
             is_error: update.status === "failed",
           },
         ],
       },
+      ...(toolUseResult ? { toolUseResult } : {}),
     };
     this.count++;
     out.push(message);

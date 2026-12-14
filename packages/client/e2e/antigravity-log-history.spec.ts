@@ -104,13 +104,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const text = m.params.prompt[0].text;
     logStep('USER_INPUT', 'USER_EXPLICIT', { content: '<USER_REQUEST>\\n' + text + '\\n</USER_REQUEST>' });
     // A BIG_ prompt gets a reply of about 1.2 MB named after it; a SLOW_
-    // prompt streams a short reply for about 50 s.
+    // prompt streams a short reply across the shortened replay/split window.
     const big = text.startsWith('BIG_');
     const slow = text.startsWith('SLOW_');
     const first = big || slow ? text + '_REPLY' : 'RESUMED_REPLY';
     const last = big || slow ? ' ' + text + '_DONE' : ' RESUMED_REPLY_DONE';
     const body = big ? ' ' + 'x'.repeat(40000) : ' streamed';
-    const chunks = big ? 30 : slow ? 50 : 60;
+    const chunks = big ? 30 : slow ? 14 : 60;
     const pause = slow ? 1000 : 100;
     let sent = 0;
     const chunk = () => {
@@ -137,7 +137,12 @@ async function serve(
   nativeId: string,
   options: { resumable?: boolean; hosted?: boolean } = {},
 ) {
-  const env: NodeJS.ProcessEnv = { ENABLED_PROVIDERS: "antigravity" };
+  const env: NodeJS.ProcessEnv = {
+    ENABLED_PROVIDERS: "antigravity",
+    // Keep Process replay bucket rotation and live-memory split-age coherent
+    // while exercising real timer-driven rotation without 45s real-time waits.
+    YEP_TEST_PROCESS_REPLAY_BUCKET_MS: "3000",
+  };
   let projectId = "";
   let started = "";
   let store = "";
@@ -434,7 +439,8 @@ test("shows a stopped conversation whose log it cannot read as one row saying so
   const unreadableId = "a9a90000-0000-4000-8000-000000000198";
   const { server, projectId, started, store, nextStep } =
     await serve(unreadableId);
-  // A record with a field no observed agy writes: an unknown log.
+  // A step_index that does not increase (e.g. a second agy writing): a
+  // whole-page unknown log (topics/antigravity.md).
   await appendFile(
     join(
       store,
@@ -444,7 +450,7 @@ test("shows a stopped conversation whose log it cannot read as one row saying so
       "logs",
       "transcript_full.jsonl",
     ),
-    `${JSON.stringify({ step_index: nextStep, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T08:00:00Z", content: "UNSHOWN_REPLY", novel: 1 })}\n`,
+    `${JSON.stringify({ step_index: nextStep - 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T08:00:00Z", content: "UNSHOWN_REPLY" })}\n`,
   );
   for (const viewport of [
     { name: "desktop" as const, width: 1000, height: 600 },

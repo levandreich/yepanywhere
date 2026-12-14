@@ -1,9 +1,15 @@
 import type { Message } from "../supervisor/types.js";
 import {
+  type AntigravityNormalizedAskQuestionInput,
+  normalizeAntigravityAskQuestionInput,
+  parseAntigravityAskQuestionAnswers,
+} from "./antigravity-ask-question.js";
+import {
   extractAntigravityInboxContent,
   normalizeInvokeSubagentInput,
   summarizeFirstLine,
 } from "./antigravity-subagent-links.js";
+import { parseAntigravityUserRequest } from "./antigravity-user-request.js";
 
 /**
  * Projects `agy`'s brain log (`transcript_full.jsonl`) into the normalized
@@ -103,6 +109,8 @@ export type AntigravityLogRecord = {
       thinking?: string;
       calls: ToolCall[];
       error?: string;
+      /** Interrupted mid-response (`agy` 1.5.28 logs `status: "CANCELED"`). */
+      canceled?: true;
       /** The model call's tokens, in the nested message's usage shape. */
       usage?: AntigravityStepUsage;
       /** Its calls are unknown; the results after it are not shown. */
@@ -110,14 +118,26 @@ export type AntigravityLogRecord = {
     }
   | {
       type: "GENERIC";
-      status: "DONE" | "ERROR" | "RUNNING";
+      status: AntigravityResultStatus;
       content: string;
     }
+  /**
+   * A line whose step is readable but whose record is not. It keeps the
+   * place a record of its type would have (`generic`: a tool result), so
+   * the records around it are still shown.
+   */
+  | { type: "UNREADABLE"; generic: boolean; reason: string }
   /** The text inside the `<SYSTEM_MESSAGE>` wrapper. */
   | { type: "SYSTEM_MESSAGE"; content: string }
   | { type: "CHECKPOINT"; content: string }
   | { type: "ERROR_MESSAGE"; error: string }
 );
+
+/**
+ * `CANCELED` (`agy` 1.5.26): a call cut off when the turn stopped, such as
+ * an `ask_question` nobody answered; its content is only "Step was canceled".
+ */
+export type AntigravityResultStatus = "DONE" | "ERROR" | "RUNNING" | "CANCELED";
 
 type RecordType = AntigravityLogRecord["type"];
 interface Shape {
@@ -160,7 +180,6 @@ function stepUsage(
   };
 }
 const COMMON_KEYS = ["step_index", "source", "type", "status", "created_at"];
-/** As observed on 1.5.13 and 1.5.14. */
 const SHAPES = new Map<string, Shape>([
   [
     "USER_INPUT",
@@ -175,7 +194,7 @@ const SHAPES = new Map<string, Shape>([
     "PLANNER_RESPONSE",
     {
       source: "MODEL",
-      statuses: ["DONE", "ERROR"],
+      statuses: ["DONE", "ERROR", "CANCELED"],
       keys: [
         "model",
         "content",
@@ -190,9 +209,9 @@ const SHAPES = new Map<string, Shape>([
     "GENERIC",
     {
       source: "MODEL",
-      statuses: ["DONE", "ERROR", "RUNNING"],
+      statuses: ["DONE", "ERROR", "RUNNING", "CANCELED"],
       required: "content",
-      keys: ["error", "media"],
+      keys: ["error", "media", "exit_code"],
     },
   ],
   [
@@ -219,87 +238,13 @@ const SHAPES = new Map<string, Shape>([
   ],
 ]);
 const STRING_KEYS = new Set(["model", "content", "thinking", "error"]);
-const USER_OPEN = "<USER_REQUEST>\n";
-const USER_CLOSE = "\n</USER_REQUEST>";
-/** The blocks observed after a request, each at most once. */
-const USER_TRAILER =
-  /^(?:\n<ADDITIONAL_METADATA>\n(?:(?!<\/?ADDITIONAL_METADATA>)[\s\S])*\n<\/ADDITIONAL_METADATA>)?(?:\n<USER_SETTINGS_CHANGE>\n(?:(?!<\/?USER_SETTINGS_CHANGE>)[\s\S])*\n<\/USER_SETTINGS_CHANGE>)?$/;
-/**
- * How `agy` 1.5.13 and 1.5.14 end a prompt they clip in the log: they keep
- * the first 192,000 UTF-8 bytes of the wrapped request (cut at a character
- * boundary) and append this with the count of bytes dropped
- * (topics/antigravity-native-storage.md, "Clipped prompts").
- */
-const CLIP_BYTES = 192_000;
-const CLIP_MARK =
-  /\n<truncated ([1-9]\d{0,15}) bytes>\n\nNOTE: The output was truncated because it was too long\. Use a more targeted query or a smaller range to get the information you need\.$/;
-const TRAILER_BLOCKS = ["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"];
-/**
- * The most that may follow a real close in a clipped record: the longest
- * trailer measured was 387 characters (metadata and settings blocks).
- */
-const CLIP_TRAILER_CHARS = 512;
-
-/**
- * Whether `rest`, what follows a closed request, is the start of the
- * observed trailer: whole blocks, then at most one cut inside a block.
- */
-function trailerStart(rest: string): boolean {
-  let at = 0;
-  for (const name of TRAILER_BLOCKS) {
-    const open = `\n<${name}>\n`;
-    const close = `\n</${name}>`;
-    const tail = rest.slice(at);
-    if (open.startsWith(tail)) return true;
-    if (!tail.startsWith(open)) continue;
-    const end = tail.indexOf(close, open.length);
-    const body = tail.slice(open.length, end < 0 ? undefined : end);
-    if (body.includes(`<${name}>`) || body.includes(`</${name}>`)) return false;
-    if (end < 0) return true;
-    at += end + close.length;
-  }
-  return at === rest.length;
-}
-
-/** A prompt `agy` clipped, in the measured form, or undefined. */
-function clippedRequest(
-  content: string,
-): { text: string; clipped?: number } | undefined {
-  const mark = CLIP_MARK.exec(content);
-  if (!mark) return undefined;
-  const kept = content.slice(0, mark.index);
-  const bytes = Buffer.byteLength(kept, "utf8");
-  if (
-    !kept.startsWith(USER_OPEN) ||
-    bytes > CLIP_BYTES ||
-    bytes < CLIP_BYTES - 3
-  )
-    return undefined;
-  // The request closed before the cut (only its trailer was clipped) when
-  // the last close is followed by no more than a trailer and reads as one;
-  // any other close is part of the pasted text.
-  const close = kept.lastIndexOf(USER_CLOSE);
-  const rest = close < 0 ? "" : kept.slice(close + USER_CLOSE.length);
-  if (
-    close >= USER_OPEN.length - 1 &&
-    rest.length <= CLIP_TRAILER_CHARS &&
-    trailerStart(rest)
-  )
-    return { text: kept.slice(USER_OPEN.length, close) };
-  // Cut inside the request, or inside its closing marker.
-  let text = kept.slice(USER_OPEN.length);
-  for (let length = USER_CLOSE.length - 1; length >= 2; length--)
-    if (text.endsWith(USER_CLOSE.slice(0, length))) {
-      text = text.slice(0, -length);
-      break;
-    }
-  return { text, clipped: Number(mark[1]) };
-}
 
 const SYSTEM_OPEN =
   "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n";
 const SYSTEM_CLOSE = "\n</SYSTEM_MESSAGE>";
 
+/** All a `CANCELED` result holds after its time lines (1.5.26). */
+const CANCELED_CONTENT = "Step was canceled";
 /** `agy`'s inbox delivery, as a wake and a notice begin. */
 const INBOX_MESSAGE = "[Message] ";
 /** The time lines `agy` puts before a tool's output; the step has its time. */
@@ -328,13 +273,15 @@ function describe(value: unknown): string {
  */
 export function parseAntigravityLogRecord(
   line: string,
-): AntigravityLogRecord | { unknown: string } {
+): AntigravityLogRecord | { unknown: string; error?: unknown } {
   try {
     return parseRecord(line);
   } catch (error) {
-    // A bug, not a record shape; callers still fall back.
+    // A bug, not a record shape: callers still fall back, but never show
+    // the line as an unreadable record in place.
     return {
       unknown: `the projection failed: ${error instanceof Error ? error.message : describe(error)}`,
+      error,
     };
   }
 }
@@ -381,6 +328,8 @@ function parseRecord(line: string): AntigravityLogRecord | { unknown: string } {
     if (
       (STRING_KEYS.has(key) && typeof value !== "string") ||
       (TOKEN_KEYS.includes(key) && typeof value !== "number") ||
+      (key === "exit_code" &&
+        (typeof value !== "number" || !Number.isSafeInteger(value))) ||
       (key === "media" && !Array.isArray(value)) ||
       (key === "tool_calls" && !Array.isArray(value))
     )
@@ -393,23 +342,10 @@ function parseRecord(line: string): AntigravityLogRecord | { unknown: string } {
   switch (type as RecordType) {
     case "USER_INPUT": {
       const content = text("content")!;
-      const clip = clippedRequest(content);
-      if (clip) return { ...base, type: "USER_INPUT", ...clip };
-      const close = content.lastIndexOf(USER_CLOSE);
-      if (
-        !content.startsWith(USER_OPEN) ||
-        close < USER_OPEN.length - 1 ||
-        !USER_TRAILER.test(content.slice(close + USER_CLOSE.length))
-      )
+      const parsed = parseAntigravityUserRequest(content);
+      if (!parsed)
         return { unknown: `${at} is not a USER_REQUEST in the observed form` };
-      return {
-        ...base,
-        type: "USER_INPUT",
-        text: content.slice(
-          USER_OPEN.length,
-          Math.max(close, USER_OPEN.length),
-        ),
-      };
+      return { ...base, type: "USER_INPUT", ...parsed };
     }
     case "PLANNER_RESPONSE": {
       const calls = (field("tool_calls") as unknown[] | undefined) ?? [];
@@ -435,6 +371,7 @@ function parseRecord(line: string): AntigravityLogRecord | { unknown: string } {
         ...optional("content"),
         ...optional("thinking"),
         ...optional("error"),
+        ...(status === "CANCELED" ? { canceled: true as const } : {}),
         ...stepUsage(field),
       };
     }
@@ -442,7 +379,7 @@ function parseRecord(line: string): AntigravityLogRecord | { unknown: string } {
       return {
         ...base,
         type: "GENERIC",
-        status: status as "DONE" | "ERROR" | "RUNNING",
+        status: status as AntigravityResultStatus,
         content: text("content")!,
       };
     case "SYSTEM_MESSAGE": {
@@ -499,16 +436,16 @@ export interface AntigravityLogHead {
   /** Absent when an error too long for the head comes first. */
   createdAt?: string;
   error?: string;
+  /** Why the line is not a record YA reads; it holds its place. */
+  unreadable?: string;
 }
 
 /**
- * Every observed record begins with these keys in this order: an optional
- * `error` after `status`, then `created_at`. The identity fields suffice: a
- * long error leaves the error and time out of the head. The status value
- * must end its member (a comma or closing brace follows).
+ * Optional `error` and `exit_code` members follow `status` in either order,
+ * then `created_at`. A long error can push the timestamp past the head.
  */
 const HEAD =
-  /^\{"step_index":(0|[1-9]\d{0,15}),"source":"([A-Z_]{1,32})","type":"([A-Z_]{1,32})","status":"([A-Z_]{1,32})"(?=[,}])(?:,"error":"((?:[^"\\]|\\.){0,256})")?(?:,"created_at":"([^"\\]{1,64})"[,}])?/;
+  /^\{"step_index":(0|[1-9]\d{0,15}),"source":"([A-Z_]{1,32})","type":"([A-Z_]{1,32})","status":"([A-Z_]{1,32})"(?=[,}])(?:,"exit_code":(-?(?:0|[1-9]\d{0,15}))(?=[,}]))?(?:,"error":"((?:[^"\\]|\\.){0,256})"(?:,"exit_code":(-?(?:0|[1-9]\d{0,15}))(?=[,}]))?)?(?:,"created_at":"([^"\\]{1,64})"(?=[,}]))?/;
 
 /** A record's leading fields, or undefined when they are not in that form. */
 export function parseAntigravityLogHead(
@@ -516,28 +453,76 @@ export function parseAntigravityLogHead(
 ): AntigravityLogHead | undefined {
   const match = HEAD.exec(prefix);
   if (!match) return undefined;
+  const [
+    ,
+    stepIndex,
+    source,
+    type,
+    status,
+    exitBefore,
+    errorText,
+    exitAfter,
+    createdAt,
+  ] = match;
+  const step = Number(stepIndex);
+  const shape = SHAPES.get(type!);
+  const exitCode = exitBefore ?? exitAfter;
+  // An invalid or repeated member can be left over by the optional matches.
+  if (
+    !shape ||
+    shape.source !== source ||
+    !shape.statuses.includes(status!) ||
+    !Number.isSafeInteger(step) ||
+    (exitBefore !== undefined && exitAfter !== undefined) ||
+    prefix.startsWith(',"exit_code":', match[0].length) ||
+    (exitCode !== undefined &&
+      (!shape.keys.includes("exit_code") ||
+        !Number.isSafeInteger(Number(exitCode))))
+  )
+    return undefined;
   let error: string | undefined;
-  if (match[5] !== undefined)
+  if (errorText !== undefined)
     try {
-      error = JSON.parse(`"${match[5]}"`) as string;
+      error = JSON.parse(`"${errorText}"`) as string;
     } catch {
       return undefined;
     }
-  const shape = SHAPES.get(match[3]!);
-  if (
-    !shape ||
-    shape.source !== match[2] ||
-    !shape.statuses.includes(match[4]!) ||
-    !Number.isSafeInteger(Number(match[1]))
-  )
-    return undefined;
   return {
-    step: Number(match[1]),
-    source: match[2]!,
-    type: match[3]!,
-    status: match[4]!,
-    ...(match[6] === undefined ? {} : { createdAt: match[6] }),
+    step,
+    source,
+    type: type!,
+    status: status!,
+    ...(createdAt === undefined ? {} : { createdAt }),
     ...(error === undefined ? {} : { error }),
+  };
+}
+
+/**
+ * The leading fields of a line that is not a record YA reads, as far as
+ * they are in the observed order. Only `step_index` is required.
+ */
+const UNREADABLE_HEAD =
+  /^\{"step_index":(0|[1-9]\d{0,15}),(?:"source":"[^"\\]{0,64}",)?(?:"type":"([^"\\]{0,64})"[,}])?(?:"status":"[^"\\]{0,64}"[,}])?(?:"exit_code":-?(?:0|[1-9]\d{0,15})[,}])?(?:"error":"(?:[^"\\]|\\.){0,256}"[,}](?:"exit_code":-?(?:0|[1-9]\d{0,15})[,}])?)?(?:"created_at":"([^"\\]{1,64})"[,}])?/;
+
+/**
+ * An unreadable line as a record that holds its place, from its first bytes
+ * (`prefix`), or undefined when not even its step can be read: every record
+ * `agy` writes begins with its `step_index`, and the step is what places
+ * the line among the others and names its message.
+ */
+export function antigravityUnreadableRecord(
+  prefix: string,
+  reason: string,
+): AntigravityLogRecord | undefined {
+  const match = UNREADABLE_HEAD.exec(prefix);
+  const step = Number(match?.[1]);
+  if (!match || !Number.isSafeInteger(step)) return undefined;
+  return {
+    step,
+    createdAt: match[3] ?? "",
+    type: "UNREADABLE",
+    generic: match[2] === "GENERIC",
+    reason,
   };
 }
 
@@ -596,7 +581,7 @@ export function antigravityPlaceholderRecord(
       return {
         ...base,
         type: "GENERIC",
-        status: head.status as "DONE" | "ERROR" | "RUNNING",
+        status: head.status as AntigravityResultStatus,
         content: notice,
       };
     case "SYSTEM_MESSAGE":
@@ -634,6 +619,8 @@ interface OpenGroup {
   failed?: true;
   /** Results seen, by call index. */
   seen: boolean[];
+  /** Normalized `ask_question` inputs by call index, preserved across window splits. */
+  askQuestions?: Array<AntigravityNormalizedAskQuestionInput | undefined>;
   /** The calls' messages, when this window projected the planner record. */
   calls?: Message[];
 }
@@ -655,6 +642,8 @@ interface OpenGroup {
  */
 export class AntigravityLogProjection {
   readonly messages: Message[] = [];
+  /** Steps of the unreadable records this projection showed. */
+  readonly unreadable: number[] = [];
   records = 0;
   private previous?: number;
   private group?: OpenGroup;
@@ -689,7 +678,10 @@ export class AntigravityLogProjection {
   addLine(line: AntigravityLogLine): boolean {
     return this.guard(() => {
       if (!line.terminated) return true;
-      const prefix = line.text.slice(0, ANTIGRAVITY_LOG_HEAD_BYTES);
+      // The head's bytes, as the log source reads them.
+      const prefix = Buffer.from(line.text)
+        .subarray(0, ANTIGRAVITY_LOG_HEAD_BYTES)
+        .toString("latin1");
       const head =
         line.end - line.start > ANTIGRAVITY_LOG_RECORD_BYTES
           ? parseAntigravityLogHead(prefix)
@@ -707,9 +699,14 @@ export class AntigravityLogProjection {
             : !line.text
               ? { unknown: "the log has an empty line" }
               : parseAntigravityLogRecord(line.text);
-      return "unknown" in record
-        ? this.fail(record.unknown)
-        : this.take(record, true);
+      if (!("unknown" in record)) return this.take(record, true);
+      const unreadable =
+        "error" in record
+          ? undefined
+          : antigravityUnreadableRecord(prefix, record.unknown);
+      return unreadable
+        ? this.take(unreadable, true)
+        : this.fail(record.unknown);
     });
   }
 
@@ -720,7 +717,7 @@ export class AntigravityLogProjection {
    * report a spent read budget as the end of the log.
    */
   finish(options: { ownerLive: boolean }): AntigravityLogProjectionResult {
-    if (!options.ownerLive)
+    if (!options.ownerLive || this.group?.failed)
       this.guard(() => {
         this.closeGroup();
         return true;
@@ -770,7 +767,10 @@ export class AntigravityLogProjection {
     const group = this.group;
     if (group && !group.opaque && step > group.step + group.seen.length)
       this.closeGroup();
-    if (record.type === "GENERIC") {
+    if (
+      record.type === "GENERIC" ||
+      (record.type === "UNREADABLE" && record.generic)
+    ) {
       const owner = this.group;
       if (!owner)
         return this.fail(
@@ -782,12 +782,43 @@ export class AntigravityLogProjection {
       if (owner.opaque) return true;
       const index = step - owner.step - 1;
       owner.seen[index] = true;
-      if (project) {
+      if (
+        record.type === "GENERIC" &&
+        record.status === "CANCELED" &&
+        record.content.replace(RESULT_TIMES, "") === CANCELED_CONTENT
+      ) {
+        // Never ran to a result: interrupted, as a call the log ends before.
+        // A canceled record with any other content shows it, as an error.
+        const call = owner.calls?.[index];
+        if (call) {
+          const [block] = call.message!.content as Array<{ id: string }>;
+          call.orphanedToolUseIds = [block!.id];
+        }
+      } else if (project) {
+        if (record.type === "UNREADABLE") this.unreadable.push(step);
         const id = antigravityStepToolId(
           this.conversationId,
           owner.step,
           index,
         );
+        const content =
+          record.type === "GENERIC"
+            ? record.content.replace(RESULT_TIMES, "")
+            : `This result cannot be shown: YA cannot read its record in Antigravity's log (${record.reason}).`;
+        const isError =
+          record.type === "UNREADABLE" ||
+          record.status === "ERROR" ||
+          record.status === "CANCELED";
+        const askQuestion = !isError ? owner.askQuestions?.[index] : undefined;
+        const toolUseResult = askQuestion
+          ? {
+              questions: askQuestion.questions,
+              answers: parseAntigravityAskQuestionAnswers(
+                askQuestion.questions,
+                content,
+              ),
+            }
+          : undefined;
         this.push({
           type: "user",
           uuid: `${id}:result`,
@@ -798,11 +829,12 @@ export class AntigravityLogProjection {
               {
                 type: "tool_result",
                 tool_use_id: id,
-                content: record.content.replace(RESULT_TIMES, ""),
-                is_error: record.status === "ERROR",
+                content,
+                is_error: isError,
               },
             ],
           },
+          ...(toolUseResult ? { toolUseResult } : {}),
         });
       }
       if (owner.seen.every(Boolean)) this.group = undefined;
@@ -826,15 +858,29 @@ export class AntigravityLogProjection {
       const index = this.messages.lastIndexOf(plannerError.message);
       if (index >= 0) this.messages.splice(index, 1);
     }
-    if (record.type === "PLANNER_RESPONSE" && record.opaque)
+    // An unreadable record may have been a planner: whatever results follow
+    // it are covered, as a planner placeholder's are.
+    if (
+      (record.type === "PLANNER_RESPONSE" && record.opaque) ||
+      record.type === "UNREADABLE"
+    )
       this.group = { step, seen: [], opaque: true };
-    else if (record.type === "PLANNER_RESPONSE" && record.calls.length)
+    else if (record.type === "PLANNER_RESPONSE" && record.calls.length) {
+      const askQuestions = record.calls.map((call) =>
+        call.name === "ask_question"
+          ? normalizeAntigravityAskQuestionInput(
+              decodeAntigravityArgs(call.args),
+            )
+          : undefined,
+      );
       this.group = {
         step,
         seen: record.calls.map(() => false),
-        ...(record.error ? { failed: true as const } : {}),
+        ...(askQuestions.some(Boolean) ? { askQuestions } : {}),
+        ...(record.error || record.canceled ? { failed: true as const } : {}),
         ...(project ? { calls: [] } : {}),
       };
+    }
     if (project) this.project(record);
     return true;
   }
@@ -969,6 +1015,18 @@ export class AntigravityLogProjection {
           error: record.error,
         });
         return;
+      case "UNREADABLE":
+        this.unreadable.push(record.step);
+        this.push({
+          type: "system",
+          subtype: "informational",
+          uuid: id(),
+          timestamp,
+          content:
+            "This step cannot be shown: YA cannot read its record in Antigravity's log.",
+          details: [`Why: ${record.reason}.`],
+        });
+        return;
       default:
         return;
     }
@@ -1031,6 +1089,12 @@ export function normalizeAntigravityToolCall(
 ): { name: string; input: Record<string, unknown> } {
   if (name === "invoke_subagent") {
     return { name: "spawn_agent", input: normalizeInvokeSubagentInput(args) };
+  }
+  if (name === "ask_question") {
+    const normalized = normalizeAntigravityAskQuestionInput(args);
+    if (normalized) {
+      return { name: "AskUserQuestion", input: { ...normalized } };
+    }
   }
   if (name === "read_file") {
     const filePath = asNonEmpty(args.Path);

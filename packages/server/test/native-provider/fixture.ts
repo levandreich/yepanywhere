@@ -77,6 +77,8 @@ interface FixtureOptions {
   openCodeNestedTasks?: boolean;
 }
 
+const verifiedExecutableVersions = new Map<string, string>();
+
 export async function nativeFixture(
   provider: NativeProvider,
   mode: SteeringMode = "gentle",
@@ -134,7 +136,9 @@ export async function nativeFixture(
     auxiliary(body, path) {
       if (
         provider === "antigravity" &&
-        path.endsWith("/gemini-3.1-flash-lite-preview:streamGenerateContent")
+        /\/gemini-3\.1-flash-lite(?:-preview)?:streamGenerateContent$/.test(
+          path,
+        )
       )
         return "antigravity-title";
       if (
@@ -198,6 +202,7 @@ export async function nativeFixture(
       PI_OFFLINE: "1",
       OPENCODE_CONFIG: join(profile, "opencode.json"),
       OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "1",
       OPENCODE_DISABLE_AUTOUPDATE: "1",
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
@@ -491,17 +496,22 @@ export async function nativeFixture(
       );
     }
     const script = provider === "pi";
-    const version = (
-      await exec(
-        script ? process.execPath : executable,
-        [...(script ? [executable] : []), "--version"],
-        { cwd: project, env: environment, timeout: 5000 },
-      )
-    ).stdout.trim();
-    if (!version.split(/\s+/).includes(expectedVersion))
-      throw Error(
-        `Native ${provider} version mismatch: expected ${expectedVersion}; got ${version}`,
-      );
+    const versionCacheKey = `${provider}\0${executable}\0${expectedVersion}`;
+    let version = verifiedExecutableVersions.get(versionCacheKey);
+    if (version === undefined) {
+      version = (
+        await exec(
+          script ? process.execPath : executable,
+          [...(script ? [executable] : []), "--version"],
+          { cwd: project, env: environment, timeout: 10_000 },
+        )
+      ).stdout.trim();
+      if (!version.split(/\s+/).includes(expectedVersion))
+        throw Error(
+          `Native ${provider} version mismatch: expected ${expectedVersion}; got ${version}`,
+        );
+      verifiedExecutableVersions.set(versionCacheKey, version);
+    }
     if (provider === "claude") adapter = new ClaudeProvider();
     else if (provider === "claude-ollama") {
       ClaudeOllamaProvider.setOllamaUrl(model.url);

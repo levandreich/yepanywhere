@@ -12,6 +12,7 @@ import {
 import { relatedQuery } from "./relationship-graph-contracts.js";
 import type { SessionRelationshipRead } from "../sessions/session-relationship-read.js";
 import { receiptFollowQuery } from "./receipt-follow.js";
+import { followSession, sessionFollowQuery } from "./session-follow.js";
 import {
   attachmentUploadBody,
   attachmentUploadOffset,
@@ -22,6 +23,8 @@ import {
   requestIdSchema,
 } from "./command-contracts.js";
 import type { SessionCommands } from "./session-commands.js";
+import { scheduleOperationIds, type ScheduleApi } from "./schedule-handlers.js";
+import type { ScheduleOperation } from "./schedule-contracts.js";
 import {
   conversationQuery,
   followQuery,
@@ -45,6 +48,7 @@ import {
   apiSchema,
   operationIds,
   readOperationIds,
+  sessionDetailSchema,
   sessionSchema,
   serverMetadataSchema,
   type ApiServerMetadata,
@@ -73,6 +77,8 @@ export interface CoreApiSources {
   /** Cheap local display facts; does not discover providers or probe peers. */
   serverMetadata?(): ApiServerMetadata;
   commands?: SessionCommands;
+  /** Attached by the profile's schedule runtime once it owns the store. */
+  schedules?: ScheduleApi;
   managementEnabled?: () => boolean;
   projects(
     signal?: AbortSignal,
@@ -106,6 +112,7 @@ export interface CoreApiSources {
     query: ConversationFollowQuery,
     signal?: AbortSignal,
   ): Promise<ApiConversationFollow>;
+  subscribeSession?(sessionId: string, onChange: () => void): () => void;
   hiddenProjects?(username: string): Promise<ReadonlySet<string>>;
 }
 export { CoreApiError } from "./errors.js";
@@ -140,6 +147,7 @@ export class CoreApi {
       receiptId?: string;
       pendingRequestId?: string;
       inputId?: string;
+      scheduleId?: string;
       http?: ApiHttpRequest;
       unknownRoute?: boolean;
       body?: unknown;
@@ -160,6 +168,8 @@ export class CoreApi {
       launch?: ApiLaunchContext;
       /** Independent owner proof from the host, never a public request field. */
       ownerAuthenticated?: true;
+      /** Internal scheduled-command policy, checked again at native admission. */
+      authorizeCommand?: (projectId: string) => void;
     } = {},
   ): Promise<unknown> {
     if (input.unknownRoute)
@@ -277,6 +287,36 @@ export class CoreApi {
         404,
       );
     }
+    if (scheduleOperationIds.includes(operation)) {
+      if (!this.sources.schedules)
+        throw new CoreApiError(
+          "controller_unavailable",
+          "Schedules are unavailable on this server",
+          503,
+        );
+      return this.sources.schedules.handle(operation as ScheduleOperation, {
+        caller,
+        launch: input.launch,
+        scheduleId: input.scheduleId,
+        query: input.query,
+        body: input.body,
+        signal: input.signal,
+        projectVisible: (projectId) =>
+          caller.kind === "superuser" ||
+          (caller.kind === "peer" && peerProject(caller, projectId)),
+        session: async (sessionId) =>
+          sessionSchema.parse(
+            await this.read("session", caller, {
+              serverId: input.serverId,
+              sessionId,
+              launch: input.launch,
+              signal: input.signal,
+            }),
+          ),
+        projects: (signal) => this.sources.projects(signal),
+        providers: (signal) => this.sources.providers(signal),
+      });
+    }
     if (input.query?.projectId !== undefined && operation !== "sessions") {
       throw new CoreApiError(
         "invalid_request",
@@ -361,6 +401,14 @@ export class CoreApi {
               ? "all-projects"
               : "project-grants",
           operations: operationIds.filter((id) => {
+            if (scheduleOperationIds.includes(id))
+              return Boolean(
+                this.sources.schedules?.authorized(caller, input.launch) &&
+                  (caller.kind !== "peer" ||
+                    (caller.operations.includes(id) &&
+                      ((id !== "createSchedule" && id !== "updateSchedule") ||
+                        caller.operations.includes("session")))),
+              );
             if (caller.kind === "peer")
               return (
                 caller.operations.includes(id) &&
@@ -397,7 +445,9 @@ export class CoreApi {
         return {
           revision: API_REVISION,
           stability: "unstable",
-          operations: operationIds,
+          operations: this.sources.schedules
+            ? operationIds
+            : operationIds.filter((id) => !scheduleOperationIds.includes(id)),
           peerRouting: false,
           ...(this.sources.peerAuthentication?.()
             ? { peerAuthentication: "refresh-v1" as const }
@@ -619,6 +669,7 @@ export class CoreApi {
             )
           : undefined;
         input.signal?.throwIfAborted();
+        input.authorizeCommand?.(project.id);
         return commands.create(
           project,
           body.data,
@@ -627,6 +678,7 @@ export class CoreApi {
           async () => {
             this.commandAccess(caller, input.launch);
             assertPeerOperation(caller, operation);
+            input.authorizeCommand?.(project.id);
             if (!visible(project.id))
               throw new CoreApiError(
                 "forbidden",
@@ -661,6 +713,7 @@ export class CoreApi {
         const session = await this.readReadySession(caller, input);
         input.signal?.throwIfAborted();
         assertPeerOperation(caller, operation);
+        input.authorizeCommand?.(session.projectId);
         const attachments =
           body.data.type === "prompt" && body.data.attachmentIds
             ? await this.attachmentUploads(commands).resolve(
@@ -678,6 +731,7 @@ export class CoreApi {
           () => {
             this.commandAccess(caller, input.launch);
             assertPeerOperation(caller, operation);
+            input.authorizeCommand?.(session.projectId);
           },
           attachments,
         );
@@ -795,6 +849,68 @@ export class CoreApi {
           nextCursor: null,
         };
         return { ...receipts, ...(related ? { related } : {}) };
+      }
+      case "followSession": {
+        const parsed = sessionFollowQuery.safeParse(input.query ?? {});
+        if (!parsed.success)
+          throw new CoreApiError(
+            "invalid_request",
+            "Invalid session follow cursor or waitMs",
+            400,
+          );
+        const sessionId = input.sessionId!;
+        const signal = input.signal;
+        const readSession = async () =>
+          sessionDetailSchema.parse(
+            await this.read("session", caller, {
+              ...input,
+              query: undefined,
+              http: undefined,
+              signal,
+            }),
+          );
+        const subscribe = (onChange: () => void) => {
+          const cleanups: Array<() => void> = [];
+          const releaseAll = () => {
+            for (const release of cleanups) {
+              try {
+                release();
+              } catch {
+                // Keep cleaning up remaining listeners.
+              }
+            }
+          };
+          try {
+            const unsubSession = this.sources.subscribeSession?.(
+              sessionId,
+              onChange,
+            );
+            if (unsubSession) cleanups.push(unsubSession);
+            const launch =
+              this.sources.commands?.store.launchingSession(sessionId);
+            if (launch) {
+              cleanups.push(
+                this.sources.commands!.store.subscribe(
+                  launch.receipt.id,
+                  () => {
+                    onChange();
+                  },
+                ),
+              );
+            }
+          } catch (error) {
+            releaseAll();
+            throw error;
+          }
+          return releaseAll;
+        };
+        return followSession(
+          this.serverId,
+          readSession,
+          subscribe,
+          parsed.data,
+          signal,
+        );
       }
       case "followConversation": {
         const parsed = followQuery.safeParse(input.query ?? {});

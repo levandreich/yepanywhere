@@ -17,8 +17,10 @@ import { creationCollectionRows } from "../sessions/session-creation-view.js";
 import type { SessionClearloopBadge } from "@yep-anywhere/shared";
 import {
   isUrlProjectId,
+  isYaSessionId,
   fromUrlProjectId,
   ALL_PROVIDERS,
+  type NativeSessionFamily,
   type ProviderChildSessionSummary,
   type ProviderName,
   type NonHumanUserTurn,
@@ -30,6 +32,7 @@ import { nonHumanUserTurnField } from "../metadata/SessionMetadataService.js";
 import type { RetainedSessionCollectionState } from "@yep-anywhere/shared";
 import type { RetainedSessionCollections } from "../services/RetainedSessionCollections.js";
 import { compareProjectOptions } from "./retained-session-collections.js";
+import { sessionListTiming } from "./session-list-timing.js";
 import { createSessionContentSearchRoutes } from "./session-content-search.js";
 import { createSidebarCodexWorkerRoutes } from "./sidebar-codex-workers.js";
 import type { SessionIndexService } from "../indexes/index.js";
@@ -117,6 +120,8 @@ export interface GlobalSessionsDeps {
 export interface GlobalSessionItem {
   // From cache (cheap)
   id: string;
+  nativeSessionId?: string;
+  nativeSessionFamily?: NativeSessionFamily;
   title?: string | null;
   fullTitle?: string | null;
   createdAt?: string;
@@ -338,6 +343,7 @@ function createEmptyStats(): GlobalSessionStats {
 
 export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
   const routes = new Hono();
+  routes.use("*", sessionListTiming("sessions"));
   routes.route("/", createSessionContentSearchRoutes(deps));
   routes.route(
     "/",
@@ -848,6 +854,11 @@ export function createGlobalSessionsRoutes(deps: GlobalSessionsDeps): Hono {
         // every project is walked either way.
         const item: GlobalSessionItem = {
           id: overlaidSession.id,
+          ...(isYaSessionId(overlaidSession.id)
+            ? deps.sessionMetadataService?.identities?.viewerFields(
+                overlaidSession.id,
+              )
+            : undefined),
           title: overlaidSession.title,
           fullTitle: overlaidSession.fullTitle,
           createdAt: overlaidSession.createdAt,
