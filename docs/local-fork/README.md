@@ -9,7 +9,11 @@ Local behavior: completed codex-worker CHECKPOINT and research/implementation
 JSON reports render as cards with the exact source available. codex-worker
 assignments run as Codex sessions: the ticket is claimed by the `[ya-worker:<id>]`
 marker, the assignment is shown as a card in the parent Claude transcript and
-nested under that session in the sidebar. Codex hook warnings are shown as
+nested under that session in the sidebar. Worker protocol version 2: the
+server renames `request.json` to `claimed.json`, writes `active.json`
+(thread, turn), appends checkpoints to `checkpoints.jsonl` and finishes with
+`done.json` (ok, final, error code, usage, user input); a `cancel` file or the
+exit of the runner pid interrupts the turn. Codex hook warnings are shown as
 system messages. Other text stays unchanged.
 
 Local logic lives in local files; upstream files only carry short hook points.

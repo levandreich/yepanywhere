@@ -1,12 +1,9 @@
 import {
   appendFileSync,
+  existsSync,
   readFileSync,
   renameSync,
   writeFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,6 +15,8 @@ import type {
   TurnStartParams,
   TurnStartResponse,
 } from "./codex-protocol/index.js";
+import type { CodexErrorInfo } from "./codex-protocol/generated/v2/CodexErrorInfo.js";
+import type { TokenUsageBreakdown } from "./codex-protocol/generated/v2/TokenUsageBreakdown.js";
 
 type Ticket = {
   cwd: string;
@@ -28,15 +27,31 @@ type Ticket = {
   research: boolean;
   pid: number;
 };
+type Failure = { message?: string; codexErrorInfo?: CodexErrorInfo | null };
 type Notice = {
   threadId?: string;
   turnId?: string;
-  turn?: { id: string; status: string; error?: { message?: string } };
-  item?: { type: string; text?: string; phase?: string };
-  tokenUsage?: { total?: Record<string, number> };
-  error?: { message?: string };
+  turn?: { id: string; status: string; error?: Failure | null };
+  item?: { type: string; text?: string; phase?: string; clientId?: string | null };
+  tokenUsage?: { total?: TokenUsageBreakdown; last?: TokenUsageBreakdown };
+  error?: Failure;
   willRetry?: boolean;
 };
+/** codex-worker receipt keys; the sidebar reads the same `usage` format. */
+const USAGE = {
+  input_tokens: "inputTokens",
+  cached_input_tokens: "cachedInputTokens",
+  cache_write_input_tokens: "cacheWriteInputTokens",
+  output_tokens: "outputTokens",
+  reasoning_output_tokens: "reasoningOutputTokens",
+} as const;
+const CHECKPOINT = "CHECKPOINT ";
+
+/** A string code such as `usageLimitExceeded`; object variants keep their key. */
+function errorCode(info: CodexErrorInfo | null | undefined) {
+  if (typeof info === "string") return info;
+  return info ? (Object.keys(info)[0] ?? null) : null;
+}
 
 export function claimWorker(text: string, context: CodexTurnContext) {
   const id = text.trimEnd().match(/\n\[ya-worker:([0-9a-f]{32})\]$/)?.[1];
@@ -48,19 +63,29 @@ export function claimWorker(text: string, context: CodexTurnContext) {
     id,
   );
   const file = (name: string) => join(root, name);
-  // A marker alone never authorizes a turn. A local runner issues one single-use ticket.
-  renameSync(file("request.json"), file("claimed.json"));
-  const ticket: Ticket = JSON.parse(readFileSync(file("claimed.json"), "utf8"));
-  if (
-    resolve(ticket.cwd) !== resolve(context.options.cwd) ||
-    (ticket.resume && ticket.resume !== context.sessionId) ||
-    !Number.isSafeInteger(ticket.pid) ||
-    ticket.pid <= 0
-  )
-    throw new Error("Worker session mismatch");
-  process.kill(ticket.pid, 0);
-  if (existsSync(file("cancel"))) throw new Error("Worker cancelled");
-  return new WorkerTurn(root, ticket, context);
+  // A marker alone never authorizes a turn. A local runner issues one single-use ticket;
+  // without it (withdrawn by the runner or a repeated marker) the message is skipped.
+  try {
+    renameSync(file("request.json"), file("claimed.json"));
+  } catch {
+    return null;
+  }
+  let worker: WorkerTurn | undefined;
+  try {
+    worker = new WorkerTurn(
+      root,
+      JSON.parse(readFileSync(file("claimed.json"), "utf8")),
+      context,
+    );
+    worker.check();
+    return worker;
+  } catch (error) {
+    // The runner waits for done.json; report the refusal instead of a lost turn.
+    (worker ?? new WorkerTurn(root, {} as Ticket, context)).finish(
+      error instanceof Error ? error.message : String(error),
+    );
+    return null;
+  }
 }
 
 const MARKER = "[ya-worker:";
@@ -102,7 +127,9 @@ export async function* withWorker<C extends CodexTurnContext>(
   ) => AsyncGenerator<SDKMessage, void, void>,
 ): AsyncGenerator<SDKMessage, void, void> {
   const worker = claimWorker(extractTextFromMessage(message), context);
-  if (!worker) return yield* run(context, message);
+  if (worker === undefined) return yield* run(context, message);
+  if (!worker) return;
+  worker.message = message.uuid ?? null;
   const appServer = context.appServer;
   const request = async (method: string, params?: unknown) => {
     if (method !== "turn/start") return appServer.request(method, params);
@@ -140,14 +167,25 @@ export async function* withWorker<C extends CodexTurnContext>(
   }
 }
 
+/**
+ * One codex-worker turn. While it runs: `active.json` and CHECKPOINT lines in
+ * `checkpoints.jsonl`; at the end: `done.json` with the outcome, the final
+ * answer and the turn's token usage. `cancel` or the runner's exit interrupts it.
+ */
 export class WorkerTurn {
   private turn = "";
   private final = "";
-  private error = "";
+  private error?: { message: string; code: string | null };
   private complete = false;
   private timer?: ReturnType<typeof setTimeout>;
   private interrupted = false;
   private stopped = false;
+  /** Thread totals before this turn and at its latest observation. */
+  private base?: Record<string, number>;
+  private total?: TokenUsageBreakdown;
+  /** YA message ID of the worker prompt; other user messages came from YA. */
+  message: string | null = null;
+  private userInput = false;
   constructor(
     private root: string,
     private ticket: Ticket,
@@ -161,14 +199,21 @@ export class WorkerTurn {
     writeFileSync(path + ".tmp", JSON.stringify(value), { mode: 0o600 });
     renameSync(path + ".tmp", path);
   }
-  private event(value: unknown) {
-    appendFileSync(this.file("events.jsonl"), JSON.stringify(value) + "\n", {
-      mode: 0o600,
-    });
+  /** The ticket fits this session, its runner is alive and not cancelled. */
+  check() {
+    const { cwd, resume, pid } = this.ticket;
+    if (
+      resolve(cwd) !== resolve(this.context.options.cwd) ||
+      (resume && resume !== this.context.sessionId) ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0
+    )
+      throw new Error("Worker session mismatch");
+    process.kill(pid, 0);
+    if (existsSync(this.file("cancel"))) throw new Error("Worker cancelled");
   }
   configure(params: TurnStartParams) {
-    if (existsSync(this.file("cancel"))) throw new Error("Worker cancelled");
-    process.kill(this.ticket.pid, 0);
+    this.check();
     params.outputSchema = this.ticket.schema;
     params.model = this.ticket.model;
     params.effort = this.ticket.effort;
@@ -183,21 +228,19 @@ export class WorkerTurn {
   started(turn: string) {
     this.turn = turn;
     this.final = "";
-    this.error = "";
-    this.complete = false;
-    this.event({ type: "thread.started", thread_id: this.context.sessionId });
-    mkdirSync(this.file("steer-inbox"), { recursive: true, mode: 0o700 });
-    mkdirSync(this.file("steer-acks"), { recursive: true, mode: 0o700 });
-    this.publish("active.json", { thread: this.context.sessionId, turn });
-    this.interrupted = false;
+    this.error = undefined;
+    this.complete = this.interrupted = false;
+    this.base = this.total = undefined;
     clearTimeout(this.timer);
+    this.publish("active.json", { thread: this.context.sessionId, turn });
     this.scheduleControls();
   }
   private scheduleControls() {
     if (this.stopped || this.complete) return;
     this.timer = setTimeout(async () => {
       try {
-        await this.controls();
+        process.kill(this.ticket.pid, 0);
+        if (existsSync(this.file("cancel"))) await this.cancel();
       } catch {
         await this.cancel();
       } finally {
@@ -206,7 +249,7 @@ export class WorkerTurn {
     }, 400);
   }
   private async cancel() {
-    if (this.stopped || !this.turn || this.complete || this.interrupted) return;
+    if (this.stopped || this.complete || this.interrupted) return;
     try {
       await this.context.appServer.request("turn/interrupt", {
         threadId: this.context.sessionId,
@@ -215,42 +258,6 @@ export class WorkerTurn {
       this.interrupted = true;
     } catch {
       /* Retry while active. */
-    }
-  }
-  private async controls() {
-    if (this.stopped || !this.turn || this.complete || this.interrupted) return;
-    process.kill(this.ticket.pid, 0);
-    if (existsSync(this.file("cancel"))) return await this.cancel();
-    for (const key of readdirSync(this.file("steer-inbox")).sort()) {
-      if (!/^\d{20}-[a-f0-9]{32}\.json$/.test(key) || this.stopped) continue;
-      const path = this.file("steer-inbox/" + key);
-      try {
-        renameSync(path, path + ".sending");
-      } catch {
-        continue;
-      }
-      const req = JSON.parse(readFileSync(path + ".sending", "utf8"));
-      unlinkSync(path + ".sending");
-      const turn = this.turn;
-      let status = "rejected";
-      if (
-        req.turn === turn &&
-        typeof req.text === "string" &&
-        Buffer.byteLength(req.text) <= 8192 &&
-        req.expires > Date.now()
-      ) {
-        try {
-          await this.context.appServer.request("turn/steer", {
-            threadId: this.context.sessionId,
-            expectedTurnId: turn,
-            input: [{ type: "text", text: req.text, text_elements: [] }],
-          });
-          status = "accepted";
-        } catch {
-          status = "unknown";
-        }
-      }
-      this.publish("steer-acks/" + key, { status, turn_id: turn });
     }
   }
   observe(method: string, raw: unknown) {
@@ -263,53 +270,80 @@ export class WorkerTurn {
       return;
     if (
       method === "item/completed" &&
+      p.item?.type === "userMessage" &&
+      (p.item.clientId ?? null) !== this.message
+    )
+      this.userInput = true;
+    if (
+      method === "item/completed" &&
       p.item?.type === "agentMessage" &&
       typeof p.item.text === "string"
     ) {
-      this.event({
-        type: "item.completed",
-        item: { ...p.item, type: "agent_message" },
-      });
+      const lines = p.item.text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith(CHECKPOINT))
+        .map((line) => line.slice(CHECKPOINT.length) + "\n");
+      if (lines.length)
+        appendFileSync(this.file("checkpoints.jsonl"), lines.join(""), {
+          mode: 0o600,
+        });
       if (!p.item.phase || p.item.phase === "final_answer")
         this.final = p.item.text;
     }
     if (method === "thread/tokenUsage/updated" && p.tokenUsage?.total) {
-      const t = p.tokenUsage.total;
-      this.event({
-        type: "worker.usage",
-        usage: {
-          input_tokens: t.inputTokens,
-          output_tokens: t.outputTokens,
-          cached_input_tokens: t.cachedInputTokens,
-          reasoning_output_tokens: t.reasoningOutputTokens,
-          cache_write_input_tokens: t.cacheWriteInputTokens,
-        },
-      });
+      const { total, last } = p.tokenUsage;
+      // The first observation of the turn includes one request of this turn.
+      this.base ??= Object.fromEntries(
+        Object.values(USAGE).map((key) => [key, total[key] - (last?.[key] ?? 0)]),
+      );
+      this.total = total;
     }
     if (method === "error" && !p.willRetry)
-      this.error = p.error?.message || "Codex error";
+      this.error = {
+        message: p.error?.message || "Codex error",
+        code: errorCode(p.error?.codexErrorInfo),
+      };
     if (method === "turn/completed") {
       this.complete = p.turn?.status === "completed";
       if (!this.complete)
-        this.error =
-          p.turn?.error?.message || this.error || "Codex " + p.turn?.status;
+        this.error = {
+          message:
+            p.turn?.error?.message ||
+            this.error?.message ||
+            "Codex " + p.turn?.status,
+          code:
+            errorCode(p.turn?.error?.codexErrorInfo) ?? this.error?.code ?? null,
+        };
     }
+  }
+  private usage() {
+    const { base, total } = this;
+    if (!base || !total) return null;
+    const usage = Object.fromEntries(
+      Object.entries(USAGE).map(([name, key]) => [name, total[key] - (base[key] ?? NaN)]),
+    );
+    return Object.values(usage).every((value) => Number.isSafeInteger(value) && value >= 0)
+      ? usage
+      : null;
   }
   finish(reason?: string) {
     this.stopped = true;
     clearTimeout(this.timer);
     const ok = !reason && this.complete && !this.error && Boolean(this.final);
-    if (ok) writeFileSync(this.file("final.txt"), this.final, { mode: 0o600 });
-    this.event(
-      ok
-        ? { type: "turn.completed" }
+    this.publish("done.json", {
+      ok,
+      thread: this.context.sessionId,
+      turn: this.turn || null,
+      final: this.final || null,
+      error: ok
+        ? null
         : {
-            type: "turn.failed",
-            error: {
-              message: this.error || reason || "Incomplete worker turn",
-            },
+            message: this.error?.message || reason || "Incomplete worker turn",
+            code: this.error?.code ?? null,
           },
-    );
-    this.publish("done.json", { ok, turn: this.turn });
+      usage: this.usage(),
+      user_input: this.userInput,
+    });
   }
 }

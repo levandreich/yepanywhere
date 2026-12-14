@@ -64,7 +64,7 @@ export function createSidebarCodexWorkerRoutes(
   const routes = new Hono();
   routes.get("/codex-worker/version", (c) =>
     principalFor(c).kind === "superuser"
-      ? c.json({ version: 1 })
+      ? c.json({ version: 2 })
       : c.json({ error: "Owner required" }, 403),
   );
   routes.get("/sidebar/codex-workers", async (c) => {

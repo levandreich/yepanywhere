@@ -59,6 +59,16 @@ it("links Codex worker assignments to their Claude parent through the catalog", 
           status:
             index === 2 ? "running" : index === 5 ? "completed" : "accepted",
           worker_status: index === 1 ? "completed" : undefined,
+          ...(index === 5
+            ? {
+                tool_use_id: "toolu_1",
+                transport: "yepanywhere",
+                root: "/worker-project",
+                requested_model: "gpt-5",
+                duration_seconds: 12,
+                usage: { input_tokens: 4, output_tokens: 3 },
+              }
+            : {}),
         }),
       );
     }
@@ -74,7 +84,16 @@ it("links Codex worker assignments to their Claude parent through the catalog", 
         projectId,
         title: "Worker task",
         launches: [
-          { startedAt: new Date(5000).toISOString(), status: "completed" },
+          {
+            toolUseId: "toolu_1",
+            managed: true,
+            startedAt: new Date(5000).toISOString(),
+            status: "completed",
+            root: "/worker-project",
+            model: "gpt-5",
+            duration: 12,
+            tokens: 7,
+          },
           { startedAt: new Date(2000).toISOString(), status: "running" },
           { startedAt: new Date(1000).toISOString(), status: "completed" },
         ],
