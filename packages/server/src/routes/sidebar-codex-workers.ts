@@ -12,6 +12,15 @@ const workerSessionId = /^[a-zA-Z0-9_-]{1,128}$/;
 const assignmentFile = /^[a-f0-9]{32}\.json$/;
 
 interface Assignment {
+  tool_use_id?: string;
+  transport?: string;
+  root?: string;
+  created_at?: number;
+  status?: string;
+  worker_status?: string;
+  requested_model?: string;
+  duration_seconds?: number;
+  usage?: { input_tokens?: number; output_tokens?: number };
   claude_session_id?: unknown;
   codex_session_id?: unknown;
 }
@@ -19,7 +28,7 @@ interface Assignment {
 async function workerThreads(stateDir: string, claudeId: string) {
   const jobsDir = join(stateDir, claudeId, "jobs");
   const files = await readdir(jobsDir, { withFileTypes: true }).catch(() => []);
-  const threads = new Set<string>();
+  const threads = new Map<string, Assignment[]>();
   for (const file of files) {
     if (!file.isFile() || !assignmentFile.test(file.name)) continue;
     try {
@@ -32,7 +41,9 @@ async function workerThreads(stateDir: string, claudeId: string) {
         typeof threadId === "string" &&
         workerSessionId.test(threadId)
       ) {
-        threads.add(threadId);
+        const jobs = threads.get(threadId) ?? [];
+        jobs.push(job);
+        threads.set(threadId, jobs);
       }
     } catch {
       // Receipts may be removed concurrently. Other assignments still apply.
@@ -51,6 +62,11 @@ export function createSidebarCodexWorkerRoutes(
   ),
 ) {
   const routes = new Hono();
+  routes.get("/codex-worker/version", (c) =>
+    principalFor(c).kind === "superuser"
+      ? c.json({ version: 1 })
+      : c.json({ error: "Owner required" }, 403),
+  );
   routes.get("/sidebar/codex-workers", async (c) => {
     c.header("Cache-Control", "no-store");
     if (principalFor(c).kind !== "superuser") {
@@ -93,11 +109,13 @@ export function createSidebarCodexWorkerRoutes(
           ids:
             nativeId && workerSessionId.test(nativeId)
               ? await workerThreads(stateDir, nativeId)
-              : [],
+              : new Map<string, Assignment[]>(),
         };
       }),
     );
-    const threadIds = [...new Set(assignments.flatMap(({ ids }) => [...ids]))];
+    const threadIds = [
+      ...new Set(assignments.flatMap(({ ids }) => [...ids.keys()])),
+    ];
     if (threadIds.length === 0) return c.json([]);
 
     const rows = (await catalog.readNativeRows(threadIds)).filter(
@@ -133,9 +151,51 @@ export function createSidebarCodexWorkerRoutes(
     );
     return c.json(
       assignments.flatMap(({ parentId, ids }) =>
-        [...ids].flatMap((id) => {
+        [...ids].flatMap(([id, jobs]) => {
           const worker = workers.get(id);
-          return worker ? [{ parentId, ...worker }] : [];
+          if (!worker) return [];
+          const launches = jobs
+            .flatMap((job) => {
+              if (
+                typeof job.created_at !== "number" ||
+                !Number.isFinite(new Date(job.created_at * 1000).getTime())
+              )
+                return [];
+              return [
+                {
+                  toolUseId:
+                    typeof job.tool_use_id === "string"
+                      ? job.tool_use_id
+                      : undefined,
+                  managed: job.transport === "yepanywhere" ? true : undefined,
+                  startedAt: new Date(job.created_at * 1000).toISOString(),
+                  status:
+                    job.status === "running"
+                      ? "running"
+                      : (job.worker_status ?? job.status) === "completed"
+                        ? "completed"
+                        : "failed",
+                  root: typeof job.root === "string" ? job.root : undefined,
+                  model:
+                    typeof job.requested_model === "string"
+                      ? job.requested_model
+                      : undefined,
+                  duration:
+                    typeof job.duration_seconds === "number"
+                      ? job.duration_seconds
+                      : undefined,
+                  tokens:
+                    typeof job.usage?.input_tokens === "number" &&
+                    typeof job.usage.output_tokens === "number"
+                      ? job.usage.input_tokens + job.usage.output_tokens
+                      : undefined,
+                },
+              ];
+            })
+            .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+          return [
+            { parentId, ...worker, ...(launches.length ? { launches } : {}) },
+          ];
         }),
       ),
     );

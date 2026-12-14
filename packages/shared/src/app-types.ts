@@ -923,6 +923,7 @@ export interface AgentSession {
  * `id` is provider-native and must not be used as a YA session URL ID.
  */
 export interface ProviderChildSessionSummary {
+  startedAt?: string;
   id: string;
   parentSessionId: string;
   /** Provider-supplied task description or child name. */

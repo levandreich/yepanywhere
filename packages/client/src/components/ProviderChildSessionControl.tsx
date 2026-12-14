@@ -1,3 +1,10 @@
+import { useContext } from "react";
+import { CodexWorkers } from "../contexts/CodexWorkers";
+import {
+  workerSummary,
+  workerHref,
+  type SidebarCodexWorker,
+} from "../hooks/useSidebarCodexWorkers";
 import { SelectableCard } from "./ui/SelectableCard";
 import type { ProviderChildSessionSummary } from "@yep-anywhere/shared";
 import { useEffect, useId, useMemo, useState } from "react";
@@ -46,7 +53,9 @@ function ProviderChildSessionViewer({
   projectId: string;
   sessionId: string;
   basePath: string;
-  providerChildren: readonly ProviderChildSessionSummary[];
+  providerChildren: readonly (ProviderChildSessionSummary & {
+    worker?: SidebarCodexWorker;
+  })[];
 }) {
   const { t } = useI18n();
   const fallback = t("providerChildFallback");
@@ -70,12 +79,9 @@ function ProviderChildSessionViewer({
   if (!selected) return null;
 
   const selectedTitle = providerChildTitle(selected, fallback);
-  const selectedHref = providerChildSessionHref(
-    basePath,
-    projectId,
-    sessionId,
-    selected.id,
-  );
+  const selectedHref = selected.worker
+    ? workerHref(basePath, selected.worker)
+    : providerChildSessionHref(basePath, projectId, sessionId, selected.id);
 
   return (
     <div className={styles.viewer}>
@@ -107,6 +113,7 @@ function ProviderChildSessionViewer({
       <div className={styles.detail}>
         <ProviderChildSessionDetail
           key={selected.id}
+          worker={selected.worker}
           projectId={projectId}
           sessionId={sessionId}
           agentId={selected.id}
@@ -152,15 +159,19 @@ export function ProviderChildSessionControl({
       )?.providerChildren,
     [processes, sessionId, terminatedProcesses],
   );
-  const children = firstDefinedProviderChildren(
+  const workers = useContext(CodexWorkers);
+  const native = firstDefinedProviderChildren(
     processChildren,
     childrenFromSession,
   );
-  const activeCount = countRecentlyActiveProviderChildren(
-    children,
-    processState,
-    nowMs,
+  const children = [...native, ...workers.map(workerSummary)].sort(
+    (a, b) =>
+      Date.parse(b.startedAt ?? b.updatedAt) -
+      Date.parse(a.startedAt ?? a.updatedAt),
   );
+  const activeCount =
+    countRecentlyActiveProviderChildren(native, processState, nowMs) +
+    workers.filter((w) => w.launches?.[0]?.status === "running").length;
   const countLabel = t(
     children.length === 1
       ? "providerChildrenCountOne"

@@ -1,3 +1,5 @@
+import { useCurrentSourceRuntime } from "../contexts/SourceRuntimeContext";
+import type { SidebarCodexWorker } from "../hooks/useSidebarCodexWorkers";
 import { type ReactNode, useEffect, useState } from "react";
 import { api } from "../api/client";
 import { SessionMetadataProvider } from "../contexts/SessionMetadataContext";
@@ -12,17 +14,36 @@ interface ProviderChildSessionDetailProps {
   agentId: string;
   fallbackTitle?: string;
   actions?: ReactNode;
+  worker?: SidebarCodexWorker;
   headingLevel?: 1 | 2;
 }
 
-export function ProviderChildSessionDetail({
+export function ProviderChildSessionDetail(
+  props: ProviderChildSessionDetailProps,
+) {
+  return (
+    <SessionDetail
+      key={JSON.stringify([
+        props.projectId,
+        props.sessionId,
+        props.agentId,
+        props.worker?.id,
+      ])}
+      {...props}
+    />
+  );
+}
+
+function SessionDetail({
   projectId,
   sessionId,
   agentId,
   fallbackTitle,
   actions,
+  worker,
   headingLevel = 2,
 }: ProviderChildSessionDetailProps) {
+  const { api: sourceApi } = useCurrentSourceRuntime();
   const { t } = useI18n();
   const [content, setContent] = useState<AgentSession | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,31 +51,56 @@ export function ProviderChildSessionDetail({
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setError(null);
-    setContent(null);
-    void api
-      .getAgentSession(projectId, sessionId, agentId)
-      .then((data) => {
-        if (!cancelled) setContent(data);
-      })
-      .catch((loadError: unknown) => {
-        if (!cancelled) {
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : t("providerChildPageNotFound"),
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function refresh() {
+      const request = worker
+        ? sourceApi
+            .getSession({
+              projectId: worker.projectId,
+              sessionId: worker.id,
+              tailCompactions: 2,
+            })
+            .then(
+              (data): AgentSession => ({
+                messages: data.messages,
+                agentType: "Codex worker",
+                spawnDepth: 1,
+                description: worker.title,
+                status: worker.launches?.[0]?.status ?? "completed",
+              }),
+            )
+        : api.getAgentSession(projectId, sessionId, agentId);
+      void request
+        .then((data) => {
+          if (!cancelled) {
+            setContent(data);
+            setError(null);
+          }
+        })
+        .catch((loadError: unknown) => {
+          if (!cancelled) {
+            setError(
+              loadError instanceof Error
+                ? loadError.message
+                : t("providerChildPageNotFound"),
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoading(false);
+            if (worker?.launches?.[0]?.status === "running")
+              timer = setTimeout(refresh, 4000);
+          }
+        });
+    }
+    refresh();
     return () => {
+      clearTimeout(timer);
       cancelled = true;
     };
-  }, [agentId, projectId, sessionId, t]);
+  }, [agentId, projectId, sessionId, t, worker, sourceApi]);
 
   const title =
     content?.description ||
@@ -102,9 +148,9 @@ export function ProviderChildSessionDetail({
         {!loading && error && <p className={styles.status}>{error}</p>}
         {!loading && !error && content && (
           <SessionMetadataProvider
-            projectId={projectId}
+            projectId={worker?.projectId ?? projectId}
             projectPath={null}
-            sessionId={sessionId}
+            sessionId={worker?.id ?? sessionId}
           >
             {content.messages.length > 0 ? (
               <TaskNestedContent

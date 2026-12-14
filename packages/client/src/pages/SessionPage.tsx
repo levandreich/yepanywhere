@@ -1,3 +1,4 @@
+import { CodexWorkerProvider } from "../contexts/CodexWorkers";
 import { sessionSplitAppearance } from "./sessionSplitAppearance";
 import chromeBtwAsidePaneStyles from "../components/BtwAsidePane.module.css";
 import {
@@ -6,7 +7,7 @@ import {
 } from "./SessionLoadingProgress";
 import pageStyles from "../layouts/PageLayout.module.css";
 import { FileDropZone } from "../components/FileDropZone";
-import { SessionRouteModuleFallback } from "../components/SessionRouteModuleFallback";
+import { MessageList } from "../components/SessionTranscript";
 import { SessionComposerFooter } from "../components/SessionComposerFooter";
 import { SessionHeader } from "../components/SessionHeader";
 import type { SessionModelPanelTab } from "../components/ModelSwitchModal";
@@ -59,9 +60,6 @@ import {
   REWIND_SLASH_COMMANDS,
 } from "@yep-anywhere/shared";
 import {
-  type ComponentProps,
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -73,10 +71,7 @@ import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { getUiCreationProvenance } from "../lib/sessionCreationProvenance";
 import { createSessionApi } from "../api/sessionClient";
-import {
-  SessionViewerProvider,
-  SessionViewerTranscriptGate,
-} from "../components/SessionManagedViewer";
+import { SessionViewerProvider } from "../components/SessionManagedViewer";
 import { LastSessionFile } from "../components/LastSessionFile";
 import styles from "./SessionPage.module.css";
 import { BtwAsidePane } from "../components/BtwAsidePane";
@@ -247,24 +242,6 @@ import {
   resolveComposerDoneTarget,
   resolveComposerSessionOperation,
 } from "../lib/slashCommands";
-import { loadMessageListModule } from "../lib/sessionRouteModules";
-
-const LazyMessageList = lazy(() =>
-  loadMessageListModule().then(({ MessageList }) => ({
-    default: MessageList,
-  })),
-);
-function MessageList(props: ComponentProps<typeof LazyMessageList>) {
-  return (
-    <SessionViewerTranscriptGate>
-      <Suspense
-        fallback={<SessionRouteModuleFallback label="sessionLoading" />}
-      >
-        <LazyMessageList {...props} />
-      </Suspense>
-    </SessionViewerTranscriptGate>
-  );
-}
 
 const EMPTY_PROJECT_QUEUE_ITEMS: readonly ProjectQueueItemSummary[] = [];
 
@@ -3540,7 +3517,17 @@ function SessionPageContent({
             sessionId={sessionId}
             messageCount={messages.length}
           >
-            {content}
+            <CodexWorkerProvider
+              parent={
+                !isDomLingerParked && isClaudeProviderName(effectiveProvider)
+                  ? actualSessionId
+                  : undefined
+              }
+              active={processState === "in-turn"}
+              messages={messages}
+            >
+              {content}
+            </CodexWorkerProvider>
           </SessionIssuesProvider>
         </ComposerInsertContext>
       </RoutedSessionContext>

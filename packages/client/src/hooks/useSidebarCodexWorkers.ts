@@ -5,6 +5,7 @@ import { fetchJSON } from "../api/sourceApiFetch";
 import { useClientSummarySourceKey } from "../lib/clientSummarySourceKey";
 
 export interface SidebarCodexWorker {
+  launches?: WorkerLaunch[];
   parentId: string;
   id: string;
   projectId: string;
@@ -13,6 +14,18 @@ export interface SidebarCodexWorker {
 }
 
 const empty: SidebarCodexWorker[] = [];
+
+// Share successful parent refreshes with the sidebar, including resumed threads
+// whose session ids have not changed. Do not retain data across sources.
+type WorkerListener = (
+  source: ReturnType<typeof useClientSummarySourceKey>,
+  parent: string,
+  rows: SidebarCodexWorker[],
+) => void;
+const listeners = new Set<WorkerListener>();
+export const publishWorkers: WorkerListener = (source, parent, rows) => {
+  for (const listener of listeners) listener(source, parent, rows);
+};
 
 export function useSidebarCodexWorkers(
   rows: readonly GlobalSessionItem[],
@@ -23,9 +36,13 @@ export function useSidebarCodexWorkers(
     sourceKey: typeof sourceKey;
     workers: SidebarCodexWorker[];
   }>();
-  const parentIds = rows
-    .filter((row) => isClaudeProviderName(row.provider) && !row.isArchived)
-    .map(({ id }) => id)
+  const parentIds = [
+    ...new Set(
+      rows
+        .filter((row) => isClaudeProviderName(row.provider) && !row.isArchived)
+        .map(({ id }) => id),
+    ),
+  ]
     .sort()
     .join("\n");
   const codexIds = rows
@@ -40,6 +57,21 @@ export function useSidebarCodexWorkers(
     void codexIds;
     const controller = new AbortController();
     const parents = parentIds.split("\n");
+    const refreshed = new Map<string, SidebarCodexWorker[]>();
+    const update: WorkerListener = (source, parent, rows) => {
+      if (source !== sourceKey || !parents.includes(parent)) return;
+      refreshed.set(parent, rows);
+      setSnapshot((prev) => ({
+        sourceKey,
+        workers: [
+          ...(prev?.sourceKey === sourceKey
+            ? prev.workers.filter((w) => w.parentId !== parent)
+            : []),
+          ...rows,
+        ],
+      }));
+    };
+    listeners.add(update);
     const requests: Promise<SidebarCodexWorker[]>[] = [];
     for (let start = 0; start < parents.length; start += 64) {
       const query = new URLSearchParams();
@@ -61,9 +93,18 @@ export function useSidebarCodexWorkers(
           ? result.value
           : [],
       );
-      setSnapshot({ sourceKey, workers });
+      setSnapshot({
+        sourceKey,
+        workers: [
+          ...workers.filter((w) => !refreshed.has(w.parentId)),
+          ...[...refreshed.values()].flat(),
+        ],
+      });
     });
-    return () => controller.abort();
+    return () => {
+      listeners.delete(update);
+      controller.abort();
+    };
   }, [sourceKey, enabled, parentIds, codexIds]);
 
   const workers =
@@ -100,4 +141,31 @@ export function useSidebarCodexWorkers(
     }
     return { byParent, nestedIds };
   }, [parentIds, workers]);
+}
+
+export interface WorkerLaunch {
+  toolUseId?: string;
+  managed?: boolean;
+  root?: string;
+  startedAt: string;
+  status: "running" | "completed" | "failed";
+  model?: string;
+  duration?: number;
+  tokens?: number;
+}
+
+export function workerHref(basePath: string, worker: SidebarCodexWorker) {
+  return `${basePath}/projects/${encodeURIComponent(worker.projectId)}/sessions/${encodeURIComponent(worker.id)}`;
+}
+
+export function workerSummary(worker: SidebarCodexWorker) {
+  return {
+    id: "worker:" + worker.id,
+    parentSessionId: worker.parentId,
+    title: worker.title || "Codex worker",
+    agentType: "Codex worker",
+    updatedAt: worker.updatedAt,
+    startedAt: worker.launches?.[0]?.startedAt,
+    worker,
+  };
 }

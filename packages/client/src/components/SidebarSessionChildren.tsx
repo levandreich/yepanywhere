@@ -1,5 +1,9 @@
 import { Link } from "react-router-dom";
-import type { SidebarCodexWorker } from "../hooks/useSidebarCodexWorkers";
+import {
+  workerSummary,
+  workerHref,
+  type SidebarCodexWorker,
+} from "../hooks/useSidebarCodexWorkers";
 import { useI18n } from "../i18n";
 import {
   providerChildActivityLevels,
@@ -34,9 +38,13 @@ export function SidebarSessionChildren({
   clearPreview: () => void;
 }) {
   const { t } = useI18n();
-  const activity = providerChildActivityLevels(providerChildren);
+  const activity = providerChildActivityLevels([
+    ...providerChildren,
+    ...codexWorkers.map(workerSummary),
+  ]);
   const children = [
     ...providerChildren.map((child) => ({
+      start: child.startedAt ?? child.updatedAt,
       key: `agent:${child.id}`,
       href: providerChildSessionHref(basePath, projectId, sessionId, child.id),
       title: providerChildTitle(child, t("providerChildFallback")),
@@ -46,15 +54,16 @@ export function SidebarSessionChildren({
       current: false,
     })),
     ...codexWorkers.map((worker) => ({
+      start: worker.launches?.[0]?.startedAt ?? worker.updatedAt,
       key: `worker:${worker.id}`,
-      href: `${basePath}/projects/${encodeURIComponent(worker.projectId)}/sessions/${encodeURIComponent(worker.id)}`,
+      href: workerHref(basePath, worker),
       title: worker.title || "Codex worker",
       type: "Codex worker",
       age: formatBriefAge(worker.updatedAt),
-      activity: "older",
+      activity: activity.get("worker:" + worker.id) ?? "older",
       current: worker.id === currentChildSessionId,
     })),
-  ];
+  ].sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
   return (
     <ul
       id={id}

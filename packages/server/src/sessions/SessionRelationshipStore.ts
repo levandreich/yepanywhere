@@ -42,6 +42,7 @@ export interface RelationshipMetadata {
   receiptId?: string;
   launchId?: string;
   boundaryId?: string;
+  nativeStartedAt?: string;
   nativeUpdatedAt?: string;
 }
 export interface RelationshipFact {
@@ -151,6 +152,7 @@ function metadataJson(metadata: RelationshipMetadata = {}): string {
     "receiptId",
     "launchId",
     "boundaryId",
+    "nativeStartedAt",
     "nativeUpdatedAt",
   ] as const) {
     const value = metadata[field];

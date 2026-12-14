@@ -252,6 +252,9 @@ export function createClaudeChildSource(options: {
               const summary: ProviderChildSessionSummary = {
                 id,
                 parentSessionId: parent.id,
+                ...(fileStat.birthtimeMs > 0
+                  ? { startedAt: fileStat.birthtime.toISOString() }
+                  : {}),
                 updatedAt: fileStat.mtime.toISOString(),
               };
               const metaPath = file.slice(0, -6) + ".meta.json";

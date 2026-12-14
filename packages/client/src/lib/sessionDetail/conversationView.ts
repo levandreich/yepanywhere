@@ -27,6 +27,7 @@ const COMMAND_WRAPPERS = new Set(["command", "env", "exec", "sudo", "time"]);
 const SETUP_COMMAND = /^(?:cd|export|popd|pushd)\b/;
 
 export interface ConversationViewProjectionOptions {
+  workerCalls?: ReadonlyMap<string, unknown>;
   active: boolean;
   dismissedThinkingPreviewSlots?: ReadonlySet<ConversationThinkingPreviewSlot>;
   expandedActivityIds?: ReadonlySet<string>;
@@ -493,9 +494,11 @@ export function projectConversationView(
     expandedActivityIds = new Set<string>(),
     nowMs,
     mcpAppViews = false,
+    workerCalls,
   }: ConversationViewProjectionOptions,
 ): RenderItem[] {
   const isActivity = (item: RenderItem) =>
+    !(item.type === "tool_call" && workerCalls?.has(item.id)) &&
     conversationViewSurfaceReason(item, { mcpAppViews }) === "activity";
   const groups = groupRenderItemsIntoTurns(items);
   let lastAssistantGroupIndex = -1;

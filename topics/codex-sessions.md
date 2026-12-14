@@ -95,6 +95,24 @@ YA reads Codex app-server notifications and Codex OSS exec events as UTF-8
 JSON records separated by LF. A character split across stdout chunks survives
 unchanged. U+2028 and U+2029 inside JSON strings remain part of the payload.
 
+Warnings from completed Codex hooks appear as system notices in the live
+session. They leave the submitted prompt and turn status unchanged.
+
+## Local Claude worker sessions
+
+Local `codex-worker` assignments run as YA-owned Codex sessions. Each launch
+links to its originating Claude tool call and appears alongside native provider
+subagents in the conversation, subagent detail, and sidebar. The newest child
+activity sorts first. Resuming an assignment retains its Codex thread and YA
+identity; steering or cancelling targets only its active native turn.
+
+Only an assignment with a live, single-use local ticket receives the worker's
+structured output schema and permission mode. Ordinary Codex turns retain
+their normal output. A failed, interrupted or incomplete turn cannot publish
+a successful worker report; the local runner retains independent Git
+verification and quota policy. The runner must confirm steering delivery or
+report it as uncertain without retrying the same message.
+
 ## Scoped Codex OSS continuation
 
 Codex OSS uses `--json` for both new `codex exec` turns and subsequent

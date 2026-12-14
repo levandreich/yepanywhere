@@ -1,12 +1,12 @@
 {
   "$comment": "Line budgets for production source files over the threshold fixed in scripts/check-source-file-budgets.mjs. Owned by topics/typescript-module-boundary-refactor.md#growth-guard. Lower with `pnpm source:budgets --record`; never raise without maintainer approval and a raise record.",
-  "updated": "2026-12-08",
+  "updated": "2026-12-14",
   "files": {
     "packages/client/src/api/client.ts": {
       "maxLines": 1846
     },
     "packages/client/src/components/blocks/ToolCallRow.tsx": {
-      "maxLines": 1684
+      "maxLines": 1579
     },
     "packages/client/src/components/FileViewer.tsx": {
       "maxLines": 2462
@@ -21,7 +21,7 @@
       "maxLines": 3771
     },
     "packages/client/src/components/MessageList.tsx": {
-      "maxLines": 5517,
+      "maxLines": 5501,
       "raise": {
         "from": 5702,
         "reason": "Removing the export-star renderSelectors barrel splits its one import into per-module imports from the owning sessionDetail concern modules. Maintainer-approved 2026-11-06."
@@ -58,7 +58,7 @@
       "maxLines": 1642
     },
     "packages/client/src/pages/SessionPage.tsx": {
-      "maxLines": 3549
+      "maxLines": 3536
     },
     "packages/client/src/pages/settings/AppearanceSettings.tsx": {
       "maxLines": 1741

@@ -244,6 +244,7 @@ export class ProviderChildRelationshipService {
               ...(m.spawnDepth !== undefined
                 ? { spawnDepth: m.spawnDepth }
                 : {}),
+              ...(m.nativeStartedAt ? { startedAt: m.nativeStartedAt } : {}),
               updatedAt: m.nativeUpdatedAt ?? evidence.observedAt,
             });
           }
@@ -961,6 +962,7 @@ export class ProviderChildRelationshipService {
         ...(s.agentType ? { agentType: s.agentType.slice(0, 256) } : {}),
         ...(s.toolUseId ? { toolUseId: s.toolUseId } : {}),
         ...(s.spawnDepth !== undefined ? { spawnDepth: s.spawnDepth } : {}),
+        ...(s.startedAt ? { nativeStartedAt: s.startedAt } : {}),
         nativeUpdatedAt: s.updatedAt,
       },
     };

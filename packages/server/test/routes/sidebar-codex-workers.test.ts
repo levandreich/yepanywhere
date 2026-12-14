@@ -46,6 +46,7 @@ it("links Codex worker assignments to their Claude parent through the catalog", 
     for (const [index, claudeId, codexId] of [
       [1, parent, "worker"],
       [2, parent, "worker"],
+      [5, parent, "worker"],
       [3, "different-parent", "unrelated"],
       [4, parent, "missing-thread"],
     ] as const) {
@@ -54,6 +55,10 @@ it("links Codex worker assignments to their Claude parent through the catalog", 
         JSON.stringify({
           claude_session_id: claudeId,
           codex_session_id: codexId,
+          created_at: index,
+          status:
+            index === 2 ? "running" : index === 5 ? "completed" : "accepted",
+          worker_status: index === 1 ? "completed" : undefined,
         }),
       );
     }
@@ -68,6 +73,11 @@ it("links Codex worker assignments to their Claude parent through the catalog", 
         id: "worker",
         projectId,
         title: "Worker task",
+        launches: [
+          { startedAt: new Date(5000).toISOString(), status: "completed" },
+          { startedAt: new Date(2000).toISOString(), status: "running" },
+          { startedAt: new Date(1000).toISOString(), status: "completed" },
+        ],
         updatedAt,
       },
     ]);
