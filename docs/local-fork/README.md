@@ -16,6 +16,9 @@ server renames `request.json` to `claimed.json`, writes `active.json`
 exit of the runner pid interrupts the turn. Codex hook warnings are shown as
 system messages. Other text stays unchanged.
 
+For the assignment lifecycle and sidebar input records, see
+[Local Claude worker sessions](codex-workers.md#local-claude-worker-sessions).
+
 Local logic lives in local files; upstream files only carry short hook points.
 Keep it that way: do not move logic into upstream files and do not raise
 `scripts/source-file-budgets.json` (keep it identical to upstream).
@@ -37,7 +40,8 @@ Server:
 
 Client:
 
-- `components/RenderItemComponent.tsx` — `ToolCallRow` wrapped in `WorkerCard`.
+- `components/RenderItemComponent.tsx` — `WorkerCard` wraps the rendered
+  `tool_call` content.
 - `components/MessageList.tsx` — `WorkerCalls` context passed to
   `projectConversationView` as `workerCalls` (`lib/sessionDetail/conversationView.ts`
   keeps worker calls out of activity groups).
@@ -47,9 +51,12 @@ Client:
 - `components/SessionListItem.tsx` — `codexWorkers` prop; with workers the
   children list is `SidebarSessionChildren`, otherwise the upstream list.
   `sessionListItemPropsEqual.ts` compares `codexWorkers` by value.
-- `components/ProviderChildSessionControl.tsx`, `ProviderChildSessionDetail.tsx`
-  — workers listed with native children; worker transcript loaded from its
-  Codex session.
+- `components/ProviderChildSessionControl.tsx` — `useProviderChildrenWithWorkers`
+  merges and counts native children and workers. `providerChildWithWorkerHref`
+  links to the selected child.
+- `components/ProviderChildSessionDetail.tsx` — `useWorkerTranscript` loads
+  the worker's Codex transcript, and `withKey` in the same module resets
+  the detail when the selected child changes.
 - `components/blocks/TextBlock.tsx` — `WorkerReport` card.
 - `i18n/en.json` — local keys.
 
@@ -61,7 +68,15 @@ the budget.
 
 ```bash
 cd packages/server && npx vitest run test/sdk/providers/codex-worker-turn.test.ts test/sdk/providers/codex-hook-warning.test.ts test/routes/sidebar-codex-workers.test.ts && npx tsc --noEmit
-cd ../client && npx vitest run src/components/__tests__/Sidebar.test.tsx src/components/__tests__/SidebarSessionChildren.test.tsx src/contexts/CodexWorkers.test.ts src/components/blocks/__tests__/TextBlock.test.tsx && npx tsc --noEmit
+cd ../client && npx vitest run \
+  src/components/__tests__/Sidebar.test.tsx \
+  src/components/__tests__/SidebarCodexWorkers.test.tsx \
+  src/components/__tests__/SidebarSessionChildren.test.tsx \
+  src/contexts/CodexWorkers.test.ts \
+  src/components/blocks/__tests__/TextBlock.test.tsx \
+  src/components/blocks/__tests__/WorkerReport.test.tsx \
+  src/components/__tests__/ProviderChildSessionControl.test.tsx \
+  src/pages/__tests__/ProviderChildSessionPage.test.tsx && npx tsc --noEmit
 ```
 
 Then build shared, client and server.

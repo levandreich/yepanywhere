@@ -16,9 +16,7 @@ import {
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as sourceApiFetch from "../../api/sourceApiFetch";
 import { MultiHostWorkspaceControllerContext } from "../../contexts/MultiHostWorkspaceControllerContext";
-import type { SidebarCodexWorker } from "../../hooks/useSidebarCodexWorkers";
 import {
   FakeWorkspaceController,
   inboxItem,
@@ -300,13 +298,11 @@ vi.mock("../SessionListItem", () => ({
     title,
     activity,
     hasProjectQueue,
-    codexWorkers,
   }: {
     sessionId: string;
     title: string;
     activity?: string;
     hasProjectQueue?: boolean;
-    codexWorkers?: readonly SidebarCodexWorker[];
   }) => (
     <li data-testid={`session-${sessionId}`} data-activity={activity ?? ""}>
       {title}
@@ -314,11 +310,6 @@ vi.mock("../SessionListItem", () => ({
         <span data-testid={`thinking-${sessionId}`}>Thinking</span>
       ) : null}
       {hasProjectQueue ? <span>Q</span> : null}
-      {codexWorkers?.map(({ id, title }) => (
-        <span key={id} data-testid={`worker-${id}`}>
-          {title}
-        </span>
-      ))}
     </li>
   ),
 }));
@@ -971,53 +962,6 @@ describe("Sidebar collapsed toggle", () => {
 
     expect(screen.getByTestId("session-substantive")).toBeDefined();
     expect(screen.queryByTestId("session-thin")).toBeNull();
-  });
-
-  it("nests a Codex worker when its Claude parent is available", async () => {
-    const updatedAt = new Date().toISOString();
-    const parent = makeSession("parent", updatedAt);
-    const worker = makeSession("worker", updatedAt, { provider: "codex" });
-    globalSessionsState.sessions = [parent, worker];
-    const originalFetch = sourceApiFetch.fetchJSON;
-    using fetch = vi.spyOn(sourceApiFetch, "fetchJSON").mockImplementation(
-      async <T,>(path: string, options?: RequestInit): Promise<T> =>
-        path === "/sessions/sidebar/codex-workers?parent=parent"
-          ? ([
-              {
-                parentId: "parent",
-                id: "worker",
-                projectId: "project-1",
-                title: "Worker task",
-                updatedAt,
-              },
-            ] as T)
-          : originalFetch<T>(path, options),
-    );
-    const sidebar = () => (
-      <MemoryRouter>
-        <Sidebar
-          isOpen={true}
-          onClose={() => {}}
-          onNavigate={() => {}}
-          isDesktop={true}
-          isCollapsed={false}
-        />
-      </MemoryRouter>
-    );
-    const view = render(sidebar());
-    const nested = await within(
-      screen.getByTestId("session-parent"),
-    ).findByTestId("worker-worker");
-    expect(fetch).toHaveBeenCalledWith(
-      "/sessions/sidebar/codex-workers?parent=parent",
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-    expect(nested.textContent).toBe("Worker task");
-    expect(screen.queryByTestId("session-worker")).toBeNull();
-
-    globalSessionsState.sessions = [worker];
-    view.rerender(sidebar());
-    expect(screen.getByTestId("session-worker")).toBeDefined();
   });
 
   it("does not send duplicate-title prompt text to the console", () => {

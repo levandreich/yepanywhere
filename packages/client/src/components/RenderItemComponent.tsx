@@ -625,24 +625,22 @@ export const RenderItemComponent = memo(function RenderItemComponent({
 
       case "tool_call":
         return (
-          <WorkerCard id={item.id /* local fork: WorkerCard.tsx */}>
-            <ToolCallRow
-              id={item.id}
-              toolName={item.toolName}
-              toolInput={item.toolInput}
-              toolResult={item.toolResult}
-              workflow={item.workflow}
-              status={item.status}
-              sessionProvider={sessionProvider}
-              startTimestampMs={getEarliestMessageTimestampMs(
-                item.sourceMessages,
-              )}
-              resultTimestampMs={
-                item.sourceMessages.length > 1 ? timestampMs : null
-              }
-              mcpApp={item.mcpApp}
-            />
-          </WorkerCard>
+          <ToolCallRow
+            id={item.id}
+            toolName={item.toolName}
+            toolInput={item.toolInput}
+            toolResult={item.toolResult}
+            workflow={item.workflow}
+            status={item.status}
+            sessionProvider={sessionProvider}
+            startTimestampMs={getEarliestMessageTimestampMs(
+              item.sourceMessages,
+            )}
+            resultTimestampMs={
+              item.sourceMessages.length > 1 ? timestampMs : null
+            }
+            mcpApp={item.mcpApp}
+          />
         );
 
       case "user_prompt": {
@@ -903,6 +901,8 @@ export const RenderItemComponent = memo(function RenderItemComponent({
               />
             )}
           />
+        ) : item.type === "tool_call" ? (
+          <WorkerCard id={item.id}>{renderContent()}</WorkerCard>
         ) : (
           renderContent()
         )}
