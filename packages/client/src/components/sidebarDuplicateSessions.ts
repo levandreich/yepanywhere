@@ -57,7 +57,6 @@ export function groupSidebarDuplicateSessions<T extends GlobalSessionItem>(
   sessions: T[],
   currentSessionId: string | undefined,
   projectQueuedSessionIds: ReadonlySet<string>,
-  nestedWorkerParents?: { has(id: string): boolean },
 ): { visible: T[]; hidden: T[] } {
   const groups = new Map<string, T[]>();
   for (const s of sessions) {
@@ -94,7 +93,6 @@ export function groupSidebarDuplicateSessions<T extends GlobalSessionItem>(
         session.id === currentSessionId ||
         isActiveSession(session) ||
         projectQueuedSessionIds.has(session.id) ||
-        nestedWorkerParents?.has(session.id) ||
         session.ownership?.owner === "self" ||
         Boolean(session.parentSessionId) ||
         Boolean(session.forkedFromSessionId) ||

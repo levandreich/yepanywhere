@@ -1,11 +1,4 @@
 import {
-  eventTargetIsInside,
-  isInteractiveScrollTarget,
-  isEditableKeyboardTarget,
-} from "../lib/transcriptInteractionTargets";
-import { useContext } from "react";
-import { WorkerCalls } from "../contexts/CodexWorkers";
-import {
   getSessionIsearchShortcutScope,
   isCtrlKeyShortcut,
 } from "./composerSearchShortcuts";
@@ -37,6 +30,7 @@ import {
   type RefObject,
   startTransition,
   useCallback,
+  useContext,
   useDeferredValue,
   useEffect,
   useLayoutEffect,
@@ -45,6 +39,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { WorkerCalls } from "../contexts/CodexWorkers";
 import { createPortal, flushSync } from "react-dom";
 import { useAsyncQuestions } from "../contexts/AsyncQuestionsContext";
 import {
@@ -330,6 +325,11 @@ const FOLLOW_PRESS_CLICK_DISTANCE_PX = 3;
 const USER_TURN_NAV_SCROLL_OFFSET_PX = 12;
 const USER_TURN_NAV_VISIBILITY_TOLERANCE_PX = 1;
 const EMPTY_RENDER_ID_SET: ReadonlySet<string> = new Set();
+const INTERACTIVE_SCROLL_TARGET_SELECTOR =
+  "button, input, textarea, select, a[href], [contenteditable='true']";
+const EDITABLE_KEYBOARD_TARGET_SELECTOR =
+  "input, textarea, select, [contenteditable='true']";
+
 function highResolutionNowMs(): number {
   return typeof performance !== "undefined" &&
     typeof performance.now === "function"
@@ -388,6 +388,27 @@ function isAtScrollBottom(
   return (
     lastLine.getBoundingClientRect().bottom <=
     viewport.getBoundingClientRect().bottom + FOLLOW_BOTTOM_TOLERANCE_PX
+  );
+}
+
+function eventTargetIsInside(
+  target: EventTarget | null,
+  container: HTMLElement,
+): boolean {
+  return target instanceof Node && container.contains(target);
+}
+
+function isInteractiveScrollTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest(INTERACTIVE_SCROLL_TARGET_SELECTOR) !== null
+  );
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    target.closest(EDITABLE_KEYBOARD_TARGET_SELECTOR) !== null
   );
 }
 
@@ -583,7 +604,7 @@ function getDeferredMessageStatus({
     : `Queued regular (#${regularIndex + 1})`;
 }
 
-export interface MessageListProps {
+interface Props {
   messages: Message[];
   transcriptDisplayObjects?: readonly TranscriptDisplayObject[];
   provider?: string;
@@ -1378,7 +1399,7 @@ export const MessageList = memo(function MessageList({
   onToggleForkSummaryAutoOpen,
   onFollowForkSummary,
   bangCommandHandlers,
-}: MessageListProps) {
+}: Props) {
   const lastMessageTimestamp = messages.at(-1)?.timestamp;
   const lastMessageAtMs = useMemo(() => {
     const ms = Date.parse(lastMessageTimestamp ?? "");
@@ -2084,7 +2105,7 @@ export const MessageList = memo(function MessageList({
       historySearchWindow,
     ],
   );
-  const workerCalls = useContext(WorkerCalls);
+  const workerCalls = useContext(WorkerCalls); // local fork: CodexWorkers.tsx
   const previousConversationRenderItemsRef = useRef<readonly RenderItem[]>([]);
   const displayRenderItems = useMemo(() => {
     if (!effectiveConversationViewEnabled) return fullDisplayRenderItems;

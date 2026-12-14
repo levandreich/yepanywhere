@@ -1,4 +1,3 @@
-import { claimWorker, type WorkerTurn } from "./codex-worker-turn.js";
 /**
  * Starting a Codex turn for one queued user message: prompt assembly,
  * permission and cyber access resolution, the per-message effort, the
@@ -97,37 +96,6 @@ export async function* startCodexUserTurn(
   message: QueuedSDKUserMessage,
   prompt: CodexPromptState,
 ): AsyncGenerator<SDKMessage, void, void> {
-  const worker = claimWorker(extractTextFromMessage(message), context);
-  if (!worker) return yield* runUserTurn(context, message, prompt);
-  let failure: string | undefined = "Worker turn interrupted";
-  try {
-    yield* runUserTurn(
-      {
-        ...context,
-        logRawNotification(event) {
-          context.logRawNotification(event);
-          worker.observe(event.method, event.params);
-        },
-      },
-      message,
-      prompt,
-      worker,
-    );
-    if (!context.signal.aborted) failure = undefined;
-  } catch (error) {
-    failure = error instanceof Error ? error.message : String(error);
-    throw error;
-  } finally {
-    worker.finish(failure);
-  }
-}
-
-async function* runUserTurn(
-  context: CodexTurnStartContext,
-  message: QueuedSDKUserMessage,
-  prompt: CodexPromptState,
-  worker?: WorkerTurn,
-): AsyncGenerator<SDKMessage, void, void> {
   const {
     appServer,
     options,
@@ -140,10 +108,6 @@ async function* runUserTurn(
     threadReasoningEffort,
   } = context;
   let userPrompt = extractTextFromMessage(message);
-  if (worker)
-    userPrompt = userPrompt
-      .slice(0, userPrompt.lastIndexOf("[ya-worker:"))
-      .trimEnd();
   if (!userPrompt) {
     return;
   }
@@ -270,12 +234,10 @@ async function* runUserTurn(
   runtimeState.pendingTurnStart = pendingTurnStart;
   let turnResult: TurnStartResponse;
   try {
-    worker?.configure(turnStartParams);
     turnResult = await appServer.request<TurnStartResponse>(
       "turn/start",
       turnStartParams,
     );
-    worker?.started(turnResult.turn.id);
     runtimeState.activeTurnId = turnResult.turn.id;
     if (message.uuid) options.onNativeInputConsumed?.(sessionId, message.uuid);
     await restoreThreadEffort?.();
@@ -363,7 +325,6 @@ async function* runUserTurn(
       cyberAccessProgram,
       runtimeState.serviceTier,
     );
-    worker?.configure(retryTurnStartParams);
     if (message.turnEffort)
       retryTurnStartParams.effort = turnStartParams.effort;
     notificationBarrierSequence = appServer.lastNotificationReceiptSequence;
@@ -371,7 +332,6 @@ async function* runUserTurn(
       "turn/start",
       retryTurnStartParams,
     );
-    worker?.started(turnResult.turn.id);
     await restoreThreadEffort?.();
     log.info(
       {

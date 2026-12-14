@@ -1,11 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, it, expect, vi } from "vitest";
 import {
   WorkerTurn,
   claimWorker,
+  withWorker,
 } from "../../../src/sdk/providers/codex-worker-turn.js";
+import type { QueuedSDKUserMessage } from "../../../src/sdk/messageQueue.js";
 import type { CodexTurnContext } from "../../../src/sdk/providers/codex-turn-consumer.js";
 import type { TurnStartParams } from "../../../src/sdk/providers/codex-protocol/index.js";
 
@@ -109,6 +114,70 @@ it("routes steering to the active turn only and interrupts it on timeout", async
   expect(read("done.json").ok).toBe(false);
   await vi.advanceTimersByTimeAsync(1000);
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("runs a marked message as a worker turn and others unchanged", async () => {
+  const { dir } = setup();
+  const id = "c".repeat(32);
+  const root = join(dir, "codex-worker", "ya", id);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(
+    join(root, "request.json"),
+    JSON.stringify({
+      pid: process.pid,
+      cwd: dir,
+      research: false,
+      model: "m",
+      effort: "low",
+      schema: { type: "object" },
+    }),
+  );
+  vi.stubEnv("XDG_STATE_HOME", dir);
+  const request = vi.fn().mockResolvedValue({ turn: { id: "t1" } });
+  const context = {
+    appServer: { request },
+    options: { cwd: dir },
+    sessionId: "thread",
+    signal: new AbortController().signal,
+    logRawNotification: vi.fn(),
+  } as unknown as CodexTurnContext;
+  const seen: string[] = [];
+  const params = { sandboxPolicy: { type: "dangerFullAccess" } };
+  async function* run(turn: CodexTurnContext, input: QueuedSDKUserMessage) {
+    seen.push(input.message.content as string);
+    await turn.appServer.request("turn/start", params);
+    turn.logRawNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thread",
+        turnId: "t1",
+        item: { type: "agentMessage", text: "report" },
+      },
+    });
+    turn.logRawNotification({
+      method: "turn/completed",
+      params: { threadId: "thread", turn: { id: "t1", status: "completed" } },
+    });
+    yield* [];
+  }
+  const message = (content: string) =>
+    ({ type: "user", message: { role: "user", content } }) as never;
+  try {
+    for await (const _ of withWorker(context, message("plain"), run));
+    for await (const _ of withWorker(
+      context,
+      message(`task\n[ya-worker:${id}]`),
+      run,
+    ));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  expect(seen).toEqual(["plain", "task"]);
+  expect(params).toMatchObject({ model: "m", effort: "low" });
+  expect(JSON.parse(readFileSync(join(root, "done.json"), "utf8"))).toEqual({
+    ok: true,
+    turn: "t1",
+  });
 });
 
 it("does not start a cancelled worker turn", () => {

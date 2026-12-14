@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import {
   workerSummary,
   workerHref,
@@ -16,28 +16,25 @@ import styles from "./SessionListItem.module.css";
 
 export function SidebarSessionChildren({
   id,
-  label,
   basePath,
   projectId,
   sessionId,
   providerChildren,
   codexWorkers = [],
-  currentChildSessionId,
   onNavigate,
   clearPreview,
 }: {
   id: string;
-  label: string;
   basePath: string;
   projectId: string;
   sessionId: string;
   providerChildren: ProviderChildSessionSummary[];
   codexWorkers?: readonly SidebarCodexWorker[];
-  currentChildSessionId?: string;
   onNavigate?: () => void;
   clearPreview: () => void;
 }) {
   const { t } = useI18n();
+  const { pathname } = useLocation();
   const activity = providerChildActivityLevels([
     ...providerChildren,
     ...codexWorkers.map(workerSummary),
@@ -61,14 +58,14 @@ export function SidebarSessionChildren({
       type: "Codex worker",
       age: formatBriefAge(worker.updatedAt),
       activity: activity.get("worker:" + worker.id) ?? "older",
-      current: worker.id === currentChildSessionId,
+      current: pathname === workerHref(basePath, worker),
     })),
   ].sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
   return (
     <ul
       id={id}
       className={styles.providerChildrenOutline}
-      aria-label={label}
+      aria-label={t("sidebarChildSessions")}
       onPointerEnter={(event) => {
         event.stopPropagation();
         clearPreview();

@@ -7,7 +7,7 @@ import {
 } from "./SessionLoadingProgress";
 import pageStyles from "../layouts/PageLayout.module.css";
 import { FileDropZone } from "../components/FileDropZone";
-import { MessageList } from "../components/SessionTranscript";
+import { SessionRouteModuleFallback } from "../components/SessionRouteModuleFallback";
 import { SessionComposerFooter } from "../components/SessionComposerFooter";
 import { SessionHeader } from "../components/SessionHeader";
 import type { SessionModelPanelTab } from "../components/ModelSwitchModal";
@@ -60,6 +60,9 @@ import {
   REWIND_SLASH_COMMANDS,
 } from "@yep-anywhere/shared";
 import {
+  type ComponentProps,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -71,7 +74,10 @@ import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { getUiCreationProvenance } from "../lib/sessionCreationProvenance";
 import { createSessionApi } from "../api/sessionClient";
-import { SessionViewerProvider } from "../components/SessionManagedViewer";
+import {
+  SessionViewerProvider,
+  SessionViewerTranscriptGate,
+} from "../components/SessionManagedViewer";
 import { LastSessionFile } from "../components/LastSessionFile";
 import styles from "./SessionPage.module.css";
 import { BtwAsidePane } from "../components/BtwAsidePane";
@@ -242,6 +248,24 @@ import {
   resolveComposerDoneTarget,
   resolveComposerSessionOperation,
 } from "../lib/slashCommands";
+import { loadMessageListModule } from "../lib/sessionRouteModules";
+
+const LazyMessageList = lazy(() =>
+  loadMessageListModule().then(({ MessageList }) => ({
+    default: MessageList,
+  })),
+);
+function MessageList(props: ComponentProps<typeof LazyMessageList>) {
+  return (
+    <SessionViewerTranscriptGate>
+      <Suspense
+        fallback={<SessionRouteModuleFallback label="sessionLoading" />}
+      >
+        <LazyMessageList {...props} />
+      </Suspense>
+    </SessionViewerTranscriptGate>
+  );
+}
 
 const EMPTY_PROJECT_QUEUE_ITEMS: readonly ProjectQueueItemSummary[] = [];
 
@@ -3517,7 +3541,7 @@ function SessionPageContent({
             sessionId={sessionId}
             messageCount={messages.length}
           >
-            <CodexWorkerProvider
+            <CodexWorkerProvider /* local fork: CodexWorkers.tsx */
               parent={
                 !isDomLingerParked && isClaudeProviderName(effectiveProvider)
                   ? actualSessionId

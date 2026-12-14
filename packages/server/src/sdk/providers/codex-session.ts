@@ -118,6 +118,7 @@ import {
   extractTextFromMessage,
   startCodexUserTurn,
 } from "./codex-turn-start.js";
+import { withWorker } from "./codex-worker-turn.js";
 import {
   codexRouterArguments,
   codexRouterEnvironment,
@@ -773,7 +774,10 @@ export class CodexSession {
         if (signal.aborted) {
           break;
         }
-        yield* startCodexUserTurn(turnContext, message, prompt);
+        // local fork: codex-worker-turn.ts
+        yield* withWorker(turnContext, message, (context, input) =>
+          startCodexUserTurn(context, input, prompt),
+        );
       }
     } finally {
       signal.removeEventListener("abort", stopMessageWait);

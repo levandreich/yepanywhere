@@ -38,6 +38,7 @@ import {
   asCodexTurnPlanUpdatedNotification,
   readCodexTurnErrorDetail,
 } from "./codex-notification-guards.js";
+import { convertHookWarnings } from "./codex-hook-warnings.js";
 import type { JsonRpcNotification } from "./codex-json-rpc.js";
 import {
   buildItemEventKey,
@@ -209,33 +210,8 @@ export function convertNotificationToSDKMessages(
   liveEventState: CodexLiveEventState,
 ): SDKMessage[] {
   switch (notification.method) {
-    case "hook/completed": {
-      const params = notification.params as {
-        turnId?: unknown;
-        run?: { id?: unknown; entries?: unknown };
-      } | null;
-      const run = params?.run;
-      if (typeof run?.id !== "string" || !Array.isArray(run.entries)) {
-        return [];
-      }
-      const turnId = getOptionalString(params?.turnId) ?? "session";
-      return run.entries.flatMap((entry, index): SDKMessage[] => {
-        if (entry?.kind !== "warning" || typeof entry.text !== "string") {
-          return [];
-        }
-        return [
-          {
-            type: "system",
-            subtype: "informational",
-            level: "warning",
-            uuid: `codex-hook-warning-${sessionId}-${turnId}-${run.id}-${index}`,
-            session_id: sessionId,
-            content: entry.text,
-          },
-        ];
-      });
-    }
-
+    case "hook/completed": // local fork: codex-hook-warnings.ts
+      return convertHookWarnings(notification.params, sessionId);
     case "thread/tokenUsage/updated": {
       const usage = extractTurnUsage(notification.params);
       if (!usage) {

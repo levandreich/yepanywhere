@@ -46,6 +46,7 @@ import styles from "./RenderItemComponent.module.css";
 import { WorkflowContext } from "./WorkflowOutput";
 import { WorkflowAssistantOutput } from "./WorkflowAssistantOutput";
 import { SessionAppLinks } from "./SessionAppLinks";
+import { WorkerCard } from "./WorkerCard";
 interface Props {
   item: RenderItem;
   isStreaming: boolean;
@@ -623,22 +624,24 @@ export const RenderItemComponent = memo(function RenderItemComponent({
 
       case "tool_call":
         return (
-          <ToolCallRow
-            id={item.id}
-            toolName={item.toolName}
-            toolInput={item.toolInput}
-            toolResult={item.toolResult}
-            workflow={item.workflow}
-            status={item.status}
-            sessionProvider={sessionProvider}
-            startTimestampMs={getEarliestMessageTimestampMs(
-              item.sourceMessages,
-            )}
-            resultTimestampMs={
-              item.sourceMessages.length > 1 ? timestampMs : null
-            }
-            mcpApp={item.mcpApp}
-          />
+          <WorkerCard id={item.id /* local fork: WorkerCard.tsx */}>
+            <ToolCallRow
+              id={item.id}
+              toolName={item.toolName}
+              toolInput={item.toolInput}
+              toolResult={item.toolResult}
+              workflow={item.workflow}
+              status={item.status}
+              sessionProvider={sessionProvider}
+              startTimestampMs={getEarliestMessageTimestampMs(
+                item.sourceMessages,
+              )}
+              resultTimestampMs={
+                item.sourceMessages.length > 1 ? timestampMs : null
+              }
+              mcpApp={item.mcpApp}
+            />
+          </WorkerCard>
         );
 
       case "user_prompt": {

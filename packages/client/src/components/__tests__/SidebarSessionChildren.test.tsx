@@ -13,7 +13,6 @@ it("orders workers and Claude children together by launch, independent of later 
       <MemoryRouter>
         <SidebarSessionChildren
           id="children"
-          label="children"
           basePath=""
           projectId="p"
           sessionId="parent"

@@ -592,12 +592,27 @@ export function Sidebar({
     [orderedSessions.categories],
   );
 
-  const sidebarSessions = useMemo(
-    () => [
+  const { byParent: codexWorkers, nestedIds } = useSidebarCodexWorkers(
+    [
       ...filteredStarredSessions,
       ...recentDaySessions,
       ...olderSessions,
       ...Object.values(groupSessionLists).flat(),
+    ],
+    principalResolved && !isLimitedUser && (isDesktop ? !isCollapsed : isOpen),
+  ); // local fork: workers nest under their Claude session
+  const sidebarProjectIds = useMemo(
+    () => [
+      ...new Set(
+        [
+          ...filteredStarredSessions,
+          ...recentDaySessions,
+          ...olderSessions,
+          ...Object.values(groupSessionLists).flat(),
+        ]
+          .map((session) => session.projectId)
+          .filter(Boolean),
+      ),
     ],
     [
       filteredStarredSessions,
@@ -605,18 +620,6 @@ export function Sidebar({
       olderSessions,
       groupSessionLists,
     ],
-  );
-  const { byParent: codexWorkers, nestedIds } = useSidebarCodexWorkers(
-    sidebarSessions,
-    principalResolved && !isLimitedUser && (isDesktop ? !isCollapsed : isOpen),
-  );
-  const sidebarProjectIds = useMemo(
-    () => [
-      ...new Set(
-        sidebarSessions.map((session) => session.projectId).filter(Boolean),
-      ),
-    ],
-    [sidebarSessions],
   );
   const projectQueueProjectIds = useMemo(
     () =>
@@ -724,48 +727,39 @@ export function Sidebar({
   // Duplicate-title hiding is fail-open (see sidebarDuplicateSessions.ts).
   const [showHiddenRecent, setShowHiddenRecent] = useState(false);
   const [showHiddenOlder, setShowHiddenOlder] = useState(false);
-  const topLevelSessions = useCallback(
-    (sessions: SidebarSessionItem[]) =>
-      sessions.filter(({ id }) => !nestedIds.has(id)),
-    [nestedIds],
-  );
   const groupDuplicateSessions = useCallback(
-    (sessions: SidebarSessionItem[]) => {
-      const topLevel = topLevelSessions(sessions);
-      return sidebarDuplicateHidingEnabled
-        ? groupSidebarDuplicateSessions(
-            topLevel,
-            currentSessionId,
-            projectQueuedSessionIds,
-            codexWorkers,
-          )
-        : { visible: topLevel, hidden: [] };
-    },
-    [
-      topLevelSessions,
-      sidebarDuplicateHidingEnabled,
-      currentSessionId,
-      projectQueuedSessionIds,
-      codexWorkers,
-    ],
-  );
-  const { visible: visibleRecent, hidden: hiddenRecent } = useMemo(
-    () => groupDuplicateSessions(recentDaySessions),
-    [groupDuplicateSessions, recentDaySessions],
-  );
-  const { visible: visibleOlder, hidden: hiddenOlder } = useMemo(
-    () => groupDuplicateSessions(olderSessions),
-    [groupDuplicateSessions, olderSessions],
+    (sessions: SidebarSessionItem[]) =>
+      groupSidebarDuplicateSessions(
+        sessions,
+        currentSessionId,
+        projectQueuedSessionIds,
+      ),
+    [currentSessionId, projectQueuedSessionIds],
   );
 
+  const { visibleRecent, hiddenRecent } = useMemo(() => {
+    if (!sidebarDuplicateHidingEnabled) {
+      return { visibleRecent: recentDaySessions, hiddenRecent: [] };
+    }
+    const { visible, hidden } = groupDuplicateSessions(recentDaySessions);
+    return { visibleRecent: visible, hiddenRecent: hidden };
+  }, [
+    groupDuplicateSessions,
+    recentDaySessions,
+    sidebarDuplicateHidingEnabled,
+  ]);
+
+  const { visibleOlder, hiddenOlder } = useMemo(() => {
+    if (!sidebarDuplicateHidingEnabled) {
+      return { visibleOlder: olderSessions, hiddenOlder: [] };
+    }
+    const { visible, hidden } = groupDuplicateSessions(olderSessions);
+    return { visibleOlder: visible, hiddenOlder: hidden };
+  }, [groupDuplicateSessions, olderSessions, sidebarDuplicateHidingEnabled]);
+
   const displayed = {
-    ...Object.fromEntries(
-      Object.entries(groupSessionLists).map(([key, rows]) => [
-        key,
-        topLevelSessions(rows),
-      ]),
-    ),
-    starred: topLevelSessions(filteredStarredSessions),
+    ...groupSessionLists,
+    starred: filteredStarredSessions,
     recent: visibleRecent,
     hiddenRecent,
     older: visibleOlder,
@@ -829,7 +823,7 @@ export function Sidebar({
   // hover card.
   const renderCompactSession = (session: SidebarSessionItem) => {
     const hasProjectQueue = projectQueuedSessionIds.has(session.id);
-    const workers = codexWorkers.get(session.id);
+    if (nestedIds.has(session.id)) return null;
     return (
       <SessionListItem
         key={session.id}
@@ -850,12 +844,7 @@ export function Sidebar({
           providerChildrenBySessionId.get(session.id) ??
           session.providerChildren
         }
-        codexWorkers={workers}
-        currentChildSessionId={
-          workers?.some(({ id }) => id === currentSessionId)
-            ? currentSessionId
-            : undefined
-        }
+        codexWorkers={codexWorkers.get(session.id)}
         status={session.ownership}
         pendingInputType={session.pendingInputType}
         hasUnread={session.hasUnread}

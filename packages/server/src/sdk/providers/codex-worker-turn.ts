@@ -10,8 +10,14 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { QueuedSDKUserMessage } from "../messageQueue.js";
+import type { SDKMessage } from "../types.js";
 import type { CodexTurnContext } from "./codex-turn-consumer.js";
-import type { TurnStartParams } from "./codex-protocol/index.js";
+import { extractTextFromMessage } from "./codex-turn-start.js";
+import type {
+  TurnStartParams,
+  TurnStartResponse,
+} from "./codex-protocol/index.js";
 
 type Ticket = {
   cwd: string;
@@ -55,6 +61,83 @@ export function claimWorker(text: string, context: CodexTurnContext) {
   process.kill(ticket.pid, 0);
   if (existsSync(file("cancel"))) throw new Error("Worker cancelled");
   return new WorkerTurn(root, ticket, context);
+}
+
+const MARKER = "[ya-worker:";
+
+function stripMarker(text: string) {
+  return text.slice(0, text.lastIndexOf(MARKER)).trimEnd();
+}
+
+/** The queued message without the worker marker; the marker ends the text. */
+function withoutMarker(message: QueuedSDKUserMessage): QueuedSDKUserMessage {
+  const content = message.message.content;
+  if (typeof content === "string")
+    return { ...message, message: { ...message.message, content: stripMarker(content) } };
+  const blocks = [...content];
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block?.type === "text" && block.text.includes(MARKER)) {
+      blocks[i] = { ...block, text: stripMarker(block.text) };
+      break;
+    }
+  }
+  return {
+    ...message,
+    message: { ...message.message, content: blocks },
+  } as QueuedSDKUserMessage;
+}
+
+/**
+ * Runs a queued message as a codex-worker turn when it carries a claimed
+ * marker: strips the marker, applies the ticket to `turn/start` and records
+ * the turn. Other messages run unchanged.
+ */
+export async function* withWorker<C extends CodexTurnContext>(
+  context: C,
+  message: QueuedSDKUserMessage,
+  run: (
+    context: C,
+    message: QueuedSDKUserMessage,
+  ) => AsyncGenerator<SDKMessage, void, void>,
+): AsyncGenerator<SDKMessage, void, void> {
+  const worker = claimWorker(extractTextFromMessage(message), context);
+  if (!worker) return yield* run(context, message);
+  const appServer = context.appServer;
+  const request = async (method: string, params?: unknown) => {
+    if (method !== "turn/start") return appServer.request(method, params);
+    worker.configure(params as TurnStartParams);
+    const result = await appServer.request<TurnStartResponse>(method, params);
+    worker.started(result.turn.id);
+    return result;
+  };
+  const server = new Proxy(appServer, {
+    get(target, key) {
+      if (key === "request") return request;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let failure: string | undefined = "Worker turn interrupted";
+  try {
+    yield* run(
+      {
+        ...context,
+        appServer: server,
+        logRawNotification(event) {
+          context.logRawNotification(event);
+          worker.observe(event.method, event.params);
+        },
+      },
+      withoutMarker(message),
+    );
+    if (!context.signal.aborted) failure = undefined;
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+    throw error;
+  } finally {
+    worker.finish(failure);
+  }
 }
 
 export class WorkerTurn {
